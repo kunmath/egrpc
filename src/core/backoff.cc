@@ -79,6 +79,14 @@ bool Backoff::CheckAndResetIfStable(TimePoint now) {
   return true;
 }
 
+void Backoff::OnConnectionLost(TimePoint now) {
+  if (IsStable(now)) {
+    Reset();
+  } else {
+    ready_since_.reset();
+  }
+}
+
 Backoff::Step Backoff::OnFailure(TimePoint now) {
   if (IsStable(now)) Reset();
   ready_since_.reset();

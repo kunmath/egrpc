@@ -1,7 +1,8 @@
 // egrpc M8 acceptance (design §8): the in-scope subset of the upstream gRPC
 // interop test client, built against UNMODIFIED grpc_cpp_plugin v1.85.4 stubs
-// for grpc.testing.TestService (gen/src/proto/grpc/testing/test.grpc.pb.*) with
-// egrpc's grpcpp shim underneath. See docs/interop.md.
+// for grpc.testing.TestService and grpc.testing.UnimplementedService
+// (gen/src/proto/grpc/testing/test.grpc.pb.*) with egrpc's grpcpp shim
+// underneath. See docs/interop.md.
 //
 // Usage: egrpc_interop_client [--server-host HOST] --server-port PORT
 //                             --ca-file CERT.pem --test-case CASE
@@ -36,6 +37,7 @@ using grpc::testing::StreamingInputCallResponse;
 using grpc::testing::StreamingOutputCallRequest;
 using grpc::testing::StreamingOutputCallResponse;
 using grpc::testing::TestService;
+using grpc::testing::UnimplementedService;
 
 namespace {
 
@@ -49,8 +51,21 @@ const char kInitialValue[] = "test_initial_metadata_value";
 const char kTrailingKey[] = "x-grpc-test-echo-trailing-bin";
 const std::string kTrailingValue("\x0a\x0b\x0a\x0b\x0a\x0b", 6);
 
+// The stubs a case may use: grpc.testing.TestService (served) and
+// grpc.testing.UnimplementedService (deliberately not registered server-side).
+struct Stubs {
+  TestService::Stub& test;
+  UnimplementedService::Stub& unimplemented;
+};
+
 // A case returns an empty string on success, else the failure reason.
-using CaseFn = std::function<std::string(TestService::Stub&)>;
+using CaseFn = std::function<std::string(Stubs&)>;
+
+// Adapts a TestService-only case to CaseFn.
+template <std::string (*F)(TestService::Stub&)>
+std::string OnTestService(Stubs& stubs) {
+  return F(stubs.test);
+}
 
 std::string StatusStr(const Status& s) {
   std::ostringstream os;
@@ -153,6 +168,25 @@ std::string StatusCodeAndMessage(TestService::Stub& stub) {
   return "";
 }
 
+// Upstream special_status_message: the status message survives the
+// grpc-message percent-encoding round trip byte for byte, including
+// leading/trailing whitespace, CR/LF, a BMP and a non-BMP code point.
+std::string SpecialStatusMessage(TestService::Stub& stub) {
+  const std::string kSpecialMessage =
+      "\t\ntest with whitespace\r\nand Unicode BMP \xE2\x98\xBA and non-BMP "
+      "\xF0\x9F\x98\x88\t\n";  // U+263A, U+1F608 in UTF-8
+  SimpleRequest req;
+  req.mutable_response_status()->set_code(2);
+  req.mutable_response_status()->set_message(kSpecialMessage);
+  ClientContext ctx;
+  SimpleResponse resp;
+  Status s = stub.UnaryCall(&ctx, req, &resp);
+  std::string err = ExpectCode("UnaryCall", s, StatusCode::UNKNOWN);
+  if (!err.empty()) return err;
+  if (s.error_message() != kSpecialMessage) return "UnaryCall: wrong message " + StatusStr(s);
+  return "";
+}
+
 bool HasMetadata(const std::multimap<grpc::string_ref, grpc::string_ref>& md, const char* key,
                  const std::string& value) {
   auto range = md.equal_range(grpc::string_ref(key));
@@ -224,6 +258,16 @@ std::string UnimplementedMethod(TestService::Stub& stub) {
                     StatusCode::UNIMPLEMENTED);
 }
 
+// Upstream unimplemented_service: a whole service the server does not
+// register fails with UNIMPLEMENTED.
+std::string UnimplementedServiceCase(Stubs& stubs) {
+  ClientContext ctx;
+  Empty resp;
+  return ExpectCode("UnimplementedService.UnimplementedCall",
+                    stubs.unimplemented.UnimplementedCall(&ctx, Empty(), &resp),
+                    StatusCode::UNIMPLEMENTED);
+}
+
 // Client-streaming and bidi are permanently out of scope (design §2): their
 // generated stubs must compile and return UNIMPLEMENTED at runtime.
 std::string ExcludedStubs(TestService::Stub& stub) {
@@ -259,14 +303,16 @@ std::string ExcludedStubs(TestService::Stub& stub) {
 
 const std::vector<std::pair<std::string, CaseFn>>& AllCases() {
   static const std::vector<std::pair<std::string, CaseFn>> cases = {
-      {"empty_unary", EmptyUnary},
-      {"large_unary", LargeUnary},
-      {"server_streaming", ServerStreaming},
-      {"status_code_and_message", StatusCodeAndMessage},
-      {"custom_metadata", CustomMetadata},
-      {"timeout_on_sleeping_server", TimeoutOnSleepingServer},
-      {"cancel_after_begin", CancelAfterBegin},
-      {"unimplemented_method", UnimplementedMethod},
+      {"empty_unary", OnTestService<EmptyUnary>},
+      {"large_unary", OnTestService<LargeUnary>},
+      {"server_streaming", OnTestService<ServerStreaming>},
+      {"status_code_and_message", OnTestService<StatusCodeAndMessage>},
+      {"special_status_message", OnTestService<SpecialStatusMessage>},
+      {"custom_metadata", OnTestService<CustomMetadata>},
+      {"timeout_on_sleeping_server", OnTestService<TimeoutOnSleepingServer>},
+      {"cancel_after_begin", OnTestService<CancelAfterBegin>},
+      {"unimplemented_method", OnTestService<UnimplementedMethod>},
+      {"unimplemented_service", UnimplementedServiceCase},
   };
   return cases;
 }
@@ -277,8 +323,9 @@ int Usage(const std::string& why) {
                "usage: egrpc_interop_client [--server-host HOST] --server-port PORT\n"
                "                            --ca-file CERT.pem --test-case CASE\n"
                "CASE: empty_unary|large_unary|server_streaming|status_code_and_message|\n"
-               "      custom_metadata|timeout_on_sleeping_server|cancel_after_begin|\n"
-               "      unimplemented_method|excluded_stubs|all\n",
+               "      special_status_message|custom_metadata|timeout_on_sleeping_server|\n"
+               "      cancel_after_begin|unimplemented_method|unimplemented_service|\n"
+               "      excluded_stubs|all\n",
                why.c_str());
   return kExitUsage;
 }
@@ -342,7 +389,7 @@ int main(int argc, char** argv) {
   if (test_case == "all") {
     selected = AllCases();
   } else if (test_case == "excluded_stubs") {
-    selected.emplace_back(test_case, ExcludedStubs);
+    selected.emplace_back(test_case, OnTestService<ExcludedStubs>);
   } else {
     for (const auto& c : AllCases()) {
       if (c.first == test_case) selected.push_back(c);
@@ -356,10 +403,13 @@ int main(int argc, char** argv) {
   const std::string target = host + ":" + std::to_string(port);
   auto channel = grpc::CreateChannel(target, grpc::SslCredentials(ssl));
   std::unique_ptr<TestService::Stub> stub = TestService::NewStub(channel);
+  std::unique_ptr<UnimplementedService::Stub> unimplemented_stub =
+      UnimplementedService::NewStub(channel);
+  Stubs stubs{*stub, *unimplemented_stub};
 
   int rc = kExitPass;
   for (const auto& c : selected) {
-    const std::string err = c.second(*stub);
+    const std::string err = c.second(stubs);
     if (err.empty()) {
       std::printf("INTEROP_CASE %s PASS\n", c.first.c_str());
     } else {

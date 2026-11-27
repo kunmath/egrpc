@@ -155,11 +155,13 @@ See [docs/codegen-pinning.md](docs/codegen-pinning.md) and
 
 ## Upstream interop
 
-All **8 of 8** applicable upstream interop cases pass against an unmodified
+**10 selected/adapted** upstream interop cases pass against an unmodified
 upstream `grpcio` `TestService`: `empty_unary`, `large_unary`,
-`server_streaming`, `status_code_and_message`, `custom_metadata`,
-`timeout_on_sleeping_server`, `cancel_after_begin` and `unimplemented_method`.
-Cases needing client/bidi streaming, compression, OAuth or xDS are excluded.
+`server_streaming`, `status_code_and_message`, `special_status_message`,
+`custom_metadata`, `timeout_on_sleeping_server`, `cancel_after_begin`,
+`unimplemented_method` and `unimplemented_service`. Some are adapted to
+server-streaming where upstream uses a bidi or client-streaming leg. Cases
+needing client/bidi streaming, compression, OAuth or xDS are excluded.
 Details and adaptations: [docs/interop.md](docs/interop.md).
 
 ## Yocto scarthgap

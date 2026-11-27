@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstring>
 
 namespace egrpc {
@@ -41,6 +42,30 @@ bool IsIpLiteral(const std::string& host) {
   return inet_pton(AF_INET, host.c_str(), &v4) == 1 || inet_pton(AF_INET6, host.c_str(), &v6) == 1;
 }
 
+// TLS 1.2 suites: ECDHE (forward secrecy) + AEAD only. TLS 1.3 suites keep
+// OpenSSL's defaults (all AEAD).
+const char kTls12CipherList[] =
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+
+// Passphrase callback that refuses: encrypted keys fail to load instead of
+// OpenSSL's default callback prompting on the controlling terminal.
+int NoPassphrase(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) { return 0; }
+
+// True when the error queue's last entry is the benign end-of-input marker a
+// PEM read loop hits after the final object (or the queue is empty).
+// BIO_new_mem_buf takes an int length.
+BIO* NewPemBio(const std::string& pem) {
+  if (pem.size() > static_cast<size_t>(INT_MAX)) return nullptr;
+  return BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+}
+
+bool PemEndOfInput() {
+  const unsigned long e = ERR_peek_last_error();  // NOLINT(runtime/int)
+  return e == 0 || (ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE);
+}
+
 }  // namespace
 
 TlsSocket::~TlsSocket() { Close(); }
@@ -55,6 +80,12 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
     error_ = "failed to set TLS 1.2 minimum: " + SslErrorQueueString();
     return false;
   }
+  if (SSL_CTX_set_cipher_list(ssl_ctx_, kTls12CipherList) != 1) {
+    error_ = "failed to set TLS 1.2 cipher list: " + SslErrorQueueString();
+    return false;
+  }
+  SSL_CTX_set_options(ssl_ctx_, SSL_OP_NO_RENEGOTIATION);
+  SSL_CTX_set_default_passwd_cb(ssl_ctx_, NoPassphrase);
   SSL_CTX_set_mode(ssl_ctx_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   if (SSL_CTX_set_alpn_protos(ssl_ctx_, kAlpnH2, sizeof(kAlpnH2)) != 0) {
     error_ = "failed to set ALPN protocols: " + SslErrorQueueString();
@@ -65,14 +96,14 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
   if (verify_peer_) {
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
     if (!config.ca_bundle_pem.empty()) {
-      BIO* bio = BIO_new_mem_buf(config.ca_bundle_pem.data(),
-                                 static_cast<int>(config.ca_bundle_pem.size()));
+      BIO* bio = NewPemBio(config.ca_bundle_pem);
       if (bio == nullptr) {
         error_ = "failed to allocate BIO for CA bundle";
         return false;
       }
       X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx_);
       int added = 0;
+      ERR_clear_error();
       for (;;) {
         X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
         if (cert == nullptr) break;
@@ -80,8 +111,13 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
         X509_free(cert);
         if (ok == 1) ++added;
       }
-      ERR_clear_error();  // expected PEM_R_NO_START_LINE at end of bundle
+      // PEM_R_NO_START_LINE is the expected end of the bundle; anything else
+      // is a malformed certificate, which upstream rejects too.
+      const bool clean_end = PemEndOfInput();
+      if (!clean_end) error_ = "malformed certificate in CA bundle PEM: " + SslErrorQueueString();
+      ERR_clear_error();
       BIO_free(bio);
+      if (!clean_end) return false;
       if (added == 0) {
         error_ = "CA bundle PEM contained no certificates";
         return false;
@@ -100,7 +136,15 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
   }
 
-  if (!config.client_cert_path.empty() || !config.client_key_path.empty()) {
+  const bool have_paths = !config.client_cert_path.empty() || !config.client_key_path.empty();
+  const bool have_pem = !config.client_cert_chain_pem.empty() || !config.client_key_pem.empty();
+  if (have_paths && have_pem) {
+    error_ =
+        "mTLS client identity must be given either as file paths or as in-memory PEM, not both";
+    return false;
+  }
+  if (have_pem) return LoadClientIdentityPem(config);
+  if (have_paths) {
     if (config.client_cert_path.empty() || config.client_key_path.empty()) {
       error_ = "mTLS config requires both client_cert_path and client_key_path";
       return false;
@@ -120,6 +164,73 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
       error_ = "client certificate and key do not match: " + SslErrorQueueString();
       return false;
     }
+  }
+  return true;
+}
+
+bool TlsSocket::LoadClientIdentityPem(const TlsConfig& config) {
+  if (config.client_cert_chain_pem.empty() || config.client_key_pem.empty()) {
+    error_ = "mTLS config requires both client_cert_chain_pem and client_key_pem";
+    return false;
+  }
+
+  BIO* bio = NewPemBio(config.client_cert_chain_pem);
+  if (bio == nullptr) {
+    error_ = "failed to allocate BIO for client certificate chain";
+    return false;
+  }
+  ERR_clear_error();
+  X509* leaf = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  if (leaf == nullptr) {
+    BIO_free(bio);
+    error_ = "client certificate chain PEM contained no certificate: " + SslErrorQueueString();
+    return false;
+  }
+  const int leaf_ok = SSL_CTX_use_certificate(ssl_ctx_, leaf);
+  X509_free(leaf);
+  if (leaf_ok != 1) {
+    BIO_free(bio);
+    error_ = "failed to use client certificate: " + SslErrorQueueString();
+    return false;
+  }
+  for (;;) {
+    X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    if (cert == nullptr) break;
+    const int ok = SSL_CTX_add1_chain_cert(ssl_ctx_, cert);
+    X509_free(cert);
+    if (ok != 1) {
+      BIO_free(bio);
+      error_ = "failed to add client chain certificate: " + SslErrorQueueString();
+      return false;
+    }
+  }
+  BIO_free(bio);
+  if (!PemEndOfInput()) {
+    error_ = "malformed certificate in client certificate chain PEM: " + SslErrorQueueString();
+    return false;
+  }
+  ERR_clear_error();  // expected PEM_R_NO_START_LINE after the last certificate
+
+  bio = NewPemBio(config.client_key_pem);
+  if (bio == nullptr) {
+    error_ = "failed to allocate BIO for client key";
+    return false;
+  }
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, NoPassphrase, nullptr);
+  BIO_free(bio);
+  if (key == nullptr) {
+    error_ = "failed to parse client key PEM: " + SslErrorQueueString();
+    return false;
+  }
+  const int key_ok = SSL_CTX_use_PrivateKey(ssl_ctx_, key);
+  EVP_PKEY_free(key);
+  if (key_ok != 1) {
+    error_ = "failed to use client key: " + SslErrorQueueString();
+    return false;
+  }
+  if (SSL_CTX_check_private_key(ssl_ctx_) != 1) {
+    error_ = "client certificate and key do not match: " + SslErrorQueueString();
+    return false;
   }
   return true;
 }
@@ -163,6 +274,7 @@ bool TlsSocket::StartConnect(const std::string& host, const std::vector<Resolved
     return false;
   }
   host_ = host;
+  tls_name_ = config.server_name_override.empty() ? host : config.server_name_override;
   last_tls_error_.clear();
 
   if (!CreateSslContext(config)) {
@@ -246,21 +358,24 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
     if (ssl_ == nullptr) return Fail("SSL_new failed: " + SslErrorQueueString());
     if (SSL_set_fd(ssl_, fd_) != 1) return Fail("SSL_set_fd failed: " + SslErrorQueueString());
     SSL_set_connect_state(ssl_);
-    if (IsIpLiteral(host_)) {
+    if (IsIpLiteral(tls_name_)) {
       // No SNI for IP literals (RFC 6066); verify against the certificate's
       // IP subjectAltName instead.
       if (verify_peer_) {
         X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
-        if (X509_VERIFY_PARAM_set1_ip_asc(param, host_.c_str()) != 1) {
+        if (X509_VERIFY_PARAM_set1_ip_asc(param, tls_name_.c_str()) != 1) {
           return Fail("failed to set IP for certificate verification: " + SslErrorQueueString());
         }
       }
     } else {
-      if (SSL_set_tlsext_host_name(ssl_, host_.c_str()) != 1) {
+      if (SSL_set_tlsext_host_name(ssl_, tls_name_.c_str()) != 1) {
         return Fail("failed to set SNI host name: " + SslErrorQueueString());
       }
-      if (verify_peer_ && SSL_set1_host(ssl_, host_.c_str()) != 1) {
-        return Fail("failed to set verification host name: " + SslErrorQueueString());
+      if (verify_peer_) {
+        SSL_set_hostflags(ssl_, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(ssl_, tls_name_.c_str()) != 1) {
+          return Fail("failed to set verification host name: " + SslErrorQueueString());
+        }
       }
     }
   }
@@ -325,6 +440,44 @@ TlsSocket::IoStatus TlsSocket::HandleTlsFailure(const std::string& detail) {
     return state_ == State::kTlsHandshake ? ContinueTlsHandshake() : IoStatus::kWantWrite;
   }
   return Fail(last_tls_error_);
+}
+
+TlsSocket::IoStatus TlsSocket::SkipToNextAddress(const std::string& reason) {
+  if (state_ != State::kTcpConnecting && state_ != State::kTlsHandshake) {
+    if (error_.empty()) error_ = "SkipToNextAddress called outside the connecting phases";
+    return IoStatus::kError;
+  }
+  // The skip reason is not a TLS error: keep an earlier address's handshake
+  // failure (the more informative one) as the attempt's final error.
+  std::string earlier_tls_error = last_tls_error_;
+  const IoStatus st = HandleTlsFailure(reason);
+  if (st != IoStatus::kError) last_tls_error_ = std::move(earlier_tls_error);
+  return st;
+}
+
+bool TlsSocket::PeerMatchesHost(const std::string& host) const {
+  if (!verify_peer_) return true;
+  if (ssl_ == nullptr || state_ != State::kConnected) return false;
+  X509* cert = SSL_get_peer_certificate(ssl_);
+  if (cert == nullptr) return false;
+  const bool ok = IsIpLiteral(host)
+                      ? X509_check_ip_asc(cert, host.c_str(), 0) == 1
+                      : X509_check_host(cert, host.data(), host.size(),
+                                        X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, nullptr) == 1;
+  X509_free(cert);
+  return ok;
+}
+
+std::string AuthorityHost(const std::string& authority) {
+  if (!authority.empty() && authority[0] == '[') {
+    const size_t close = authority.find(']');
+    return close == std::string::npos ? authority : authority.substr(1, close - 1);
+  }
+  const size_t colon = authority.find(':');
+  if (colon != std::string::npos && authority.find(':', colon + 1) == std::string::npos) {
+    return authority.substr(0, colon);
+  }
+  return authority;
 }
 
 TlsSocket::IoStatus TlsSocket::ContinueConnect() {

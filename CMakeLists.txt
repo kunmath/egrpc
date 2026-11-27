@@ -133,7 +133,7 @@ install(TARGETS egrpc_static egrpc_shared
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
-install(DIRECTORY include/grpcpp include/egrpc
+install(DIRECTORY include/grpc include/grpcpp include/egrpc
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 

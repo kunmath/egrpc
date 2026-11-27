@@ -451,6 +451,33 @@ TEST_SUITE("grpc_wire") {
     CHECK(out == "ABC");
   }
 
+  TEST_CASE("Base64Decode: rejects malformed padding, keeps accepting unpadded input") {
+    std::string out;
+    // '=' present ⇒ total length must be a multiple of 4 and the padding must
+    // exactly complete the final quantum.
+    CHECK_FALSE(Base64Decode("AA=", &out));
+    CHECK_FALSE(Base64Decode("QUI==", &out));
+    CHECK_FALSE(Base64Decode("QUJD=", &out));
+    CHECK_FALSE(Base64Decode("QUJD==", &out));
+    CHECK_FALSE(Base64Decode("QUJDQQ=", &out));
+    CHECK_FALSE(Base64Decode("=", &out));
+    CHECK_FALSE(Base64Decode("==", &out));
+    CHECK_FALSE(Base64Decode("QUJDQQ=A", &out));
+
+    REQUIRE(Base64Decode("AA", &out));
+    CHECK(out == std::string(1, '\0'));
+    REQUIRE(Base64Decode("AA==", &out));
+    CHECK(out == std::string(1, '\0'));
+    REQUIRE(Base64Decode("QUJDQQ", &out));
+    CHECK(out == "ABCA");
+    REQUIRE(Base64Decode("QUJDQQ==", &out));
+    CHECK(out == "ABCA");
+    REQUIRE(Base64Decode("QUJDQUI", &out));
+    CHECK(out == "ABCAB");
+    REQUIRE(Base64Decode("QUJDQUI=", &out));
+    CHECK(out == "ABCAB");
+  }
+
   // --- ParseGrpcStatus --------------------------------------------------------
 
   TEST_CASE("ParseGrpcStatus: valid codes map to their enum") {
@@ -463,12 +490,27 @@ TEST_SUITE("grpc_wire") {
     CHECK(code == StatusCode::kUnimplemented);
   }
 
-  TEST_CASE("ParseGrpcStatus: valid but out-of-range integers map to kUnknown") {
+  TEST_CASE("ParseGrpcStatus: out-of-range integers pass through unchanged") {
     StatusCode code = StatusCode::kOk;
     REQUIRE(ParseGrpcStatus("17", &code));
-    CHECK(code == StatusCode::kUnknown);
+    CHECK(static_cast<int>(code) == 17);
     code = StatusCode::kOk;
     REQUIRE(ParseGrpcStatus("100", &code));
+    CHECK(static_cast<int>(code) == 100);
+    code = StatusCode::kOk;
+    REQUIRE(ParseGrpcStatus("2147483647", &code));  // INT32_MAX
+    CHECK(static_cast<int>(code) == 2147483647);
+    code = StatusCode::kOk;
+    REQUIRE(ParseGrpcStatus("0017", &code));  // leading zeros are digits
+    CHECK(static_cast<int>(code) == 17);
+  }
+
+  TEST_CASE("ParseGrpcStatus: values beyond INT32_MAX collapse to kUnknown") {
+    StatusCode code = StatusCode::kOk;
+    REQUIRE(ParseGrpcStatus("2147483648", &code));
+    CHECK(code == StatusCode::kUnknown);
+    code = StatusCode::kOk;
+    REQUIRE(ParseGrpcStatus("9999999999", &code));
     CHECK(code == StatusCode::kUnknown);
   }
 

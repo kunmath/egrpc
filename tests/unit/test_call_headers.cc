@@ -17,6 +17,7 @@ using egrpc::internal::ChannelOptions;
 using egrpc::internal::Http2Session;
 using egrpc::internal::StatusCode;
 using egrpc::internal::TlsConfig;
+using egrpc::internal::ValidateOutgoingMetadata;
 
 namespace {
 
@@ -78,5 +79,89 @@ TEST_SUITE("call_headers") {
     const auto result = channel.UnaryCall("/pkg.Svc/M", std::string(9, 'x'));
     CHECK(result.code == StatusCode::kResourceExhausted);
     CHECK(result.message == "Sent message larger than max (9 vs. 8)");
+  }
+  TEST_CASE("ValidateOutgoingMetadata accepts legal keys and values") {
+    std::string error;
+    CHECK(ValidateOutgoingMetadata({}, &error));
+    CHECK(ValidateOutgoingMetadata({{"x-custom", "v"},
+                                    {"a.b_c-9", "printable ~!@#$%^&*() value"},
+                                    {"empty-value", ""},
+                                    {"X-Upper-Key", "lowercased before checking"},
+                                    {"trace-bin", std::string("\x00\x01\xff\n", 4)}},
+                                   &error));
+    CHECK(error.empty());
+  }
+
+  TEST_CASE("ValidateOutgoingMetadata rejects illegal key characters") {
+    const char* kBadKeys[] = {"has space", "colon:inside", "slash/key", "quote\"",
+                              "tab\tkey",  "plus+key",     "\x80high"};
+    for (const char* key : kBadKeys) {
+      CAPTURE(key);
+      std::string error;
+      CHECK_FALSE(ValidateOutgoingMetadata({{"ok", "v"}, {key, "v"}}, &error));
+      CHECK(error.find("illegal character") != std::string::npos);
+    }
+  }
+
+  TEST_CASE("ValidateOutgoingMetadata rejects an empty key") {
+    std::string error;
+    CHECK_FALSE(ValidateOutgoingMetadata({{"", "v"}}, &error));
+    CHECK(error.find("empty") != std::string::npos);
+  }
+
+  TEST_CASE("ValidateOutgoingMetadata rejects HTTP/2 connection-specific headers") {
+    const char* kHopByHop[] = {"connection", "keep-alive", "proxy-connection", "transfer-encoding",
+                               "upgrade",    "Connection", "UPGRADE"};
+    for (const char* key : kHopByHop) {
+      CAPTURE(key);
+      std::string error;
+      CHECK_FALSE(ValidateOutgoingMetadata({{key, "x"}}, &error));
+      CHECK(error.find("connection-specific") != std::string::npos);
+    }
+  }
+
+  TEST_CASE("ValidateOutgoingMetadata rejects non-printable values on non-bin keys only") {
+    const std::string kBadValues[] = {std::string("a\nb"), std::string("tab\there"),
+                                      std::string("nul\0x", 5), std::string("del\x7f"),
+                                      std::string("utf8 \xc3\xa9")};
+    for (const std::string& value : kBadValues) {
+      CAPTURE(value);
+      std::string error;
+      CHECK_FALSE(ValidateOutgoingMetadata({{"x-key", value}}, &error));
+      CHECK(error.find("non-printable") != std::string::npos);
+      // The same bytes are legal in a -bin value (base64-encoded on the wire).
+      std::string bin_error;
+      CHECK(ValidateOutgoingMetadata({{"x-key-bin", value}}, &bin_error));
+    }
+    // Boundaries 0x20 and 0x7E are printable.
+    std::string error;
+    CHECK(ValidateOutgoingMetadata({{"x-key", " ~"}}, &error));
+  }
+
+  TEST_CASE("ValidateOutgoingMetadata skips reserved keys (dropped later, not rejected)") {
+    std::string error;
+    CHECK(ValidateOutgoingMetadata({{":authority", "evil\n"},
+                                    {":path", "/x"},
+                                    {"te", "gzip"},
+                                    {"Content-Type", "text/plain"},
+                                    {"user-agent", "bad\x01agent"},
+                                    {"grpc-timeout", "1S"},
+                                    {"grpc-encoding", "gzip"},
+                                    {"grpc-accept-encoding", "gzip"}},
+                                   &error));
+    CHECK(error.empty());
+  }
+
+  TEST_CASE("illegal metadata fails the call locally with kInternal before any I/O") {
+    // Port 1 on localhost: the check must fire before any connect attempt.
+    ChannelImpl channel("127.0.0.1", 1, TlsConfig{}, ChannelOptions{});
+    const auto bad_key = channel.UnaryCall("/pkg.Svc/M", "req", {{"bad key", "v"}});
+    CHECK(bad_key.code == StatusCode::kInternal);
+    CHECK(bad_key.message.find("illegal character") != std::string::npos);
+    const auto bad_value = channel.UnaryCall("/pkg.Svc/M", "req", {{"x-key", "line\nbreak"}});
+    CHECK(bad_value.code == StatusCode::kInternal);
+    const auto hop = channel.UnaryCall("/pkg.Svc/M", "req", {{"connection", "close"}});
+    CHECK(hop.code == StatusCode::kInternal);
+    CHECK(channel.connect_attempts() == 0u);
   }
 }

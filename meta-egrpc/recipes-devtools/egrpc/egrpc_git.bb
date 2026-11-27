@@ -50,3 +50,9 @@ do_install:append() {
 
 PACKAGES =+ "${PN}-examples"
 FILES:${PN}-examples = "${bindir}/egrpc_*"
+
+# egrpc installs headers under upstream gRPC's paths (include/grpcpp/*,
+# include/grpc/impl/connectivity_state.h): never co-install with upstream
+# grpc's development files in one image or SDK. (Recipe-sysroot overlap is
+# caught by bitbake's own file-overlap check if a recipe DEPENDS on both.)
+RCONFLICTS:${PN}-dev = "grpc-dev"

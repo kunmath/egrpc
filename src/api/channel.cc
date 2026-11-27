@@ -17,7 +17,9 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include "api/client_stream_raw_internal.h"
 #include "core/call_state.h"
@@ -31,22 +33,50 @@ bool IsBinKey(const std::string& key) {
   return key.size() >= 4 && key.compare(key.size() - 4, 4, "-bin") == 0;
 }
 
+// Splits a `-bin` header value into its comma-separated elements (an HTTP/2
+// peer may coalesce repeated binary headers into one field, §5.1), trimming
+// optional ASCII space/tab around each, and base64-decodes each element
+// (padded or unpadded) separately. Returns false if any element fails to
+// decode; *out is then unspecified.
+bool DecodeBinValue(const std::string& value, std::vector<std::string>* out) {
+  out->clear();
+  size_t start = 0;
+  for (;;) {
+    const size_t comma = value.find(',', start);
+    const size_t end = comma == std::string::npos ? value.size() : comma;
+    size_t b = start;
+    size_t e = end;
+    while (b < e && (value[b] == ' ' || value[b] == '\t')) ++b;
+    while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) --e;
+    std::string decoded;
+    if (!egrpc::internal::Base64Decode(value.substr(b, e - b), &decoded)) return false;
+    out->push_back(std::move(decoded));
+    if (comma == std::string::npos) return true;
+    start = comma + 1;
+  }
+}
+
 // Received metadata → context storage + string_ref views. `-bin` values
 // arrive base64-encoded (§5.1) and are exposed decoded, like upstream; a
-// value that fails to decode is kept raw rather than silently dropped.
-// multimap nodes are stable, so the views point into the storage safely.
+// comma-joined `-bin` value yields one entry per element, in order. A value
+// that fails to decode is kept raw (as a single entry) rather than silently
+// dropped. multimap nodes are stable, so the views point into the storage
+// safely.
 void DepositMetadata(const egrpc::internal::Http2Session::HeaderList& in,
                      std::multimap<std::string, std::string>* storage,
                      std::multimap<string_ref, string_ref>* view) {
   storage->clear();
   view->clear();
+  std::vector<std::string> elements;
   for (const auto& kv : in) {
-    std::string value = kv.second;
-    if (IsBinKey(kv.first)) {
-      std::string decoded;
-      if (egrpc::internal::Base64Decode(kv.second, &decoded)) value = std::move(decoded);
+    if (IsBinKey(kv.first) && DecodeBinValue(kv.second, &elements)) {
+      for (auto& element : elements) {
+        auto it = storage->emplace(kv.first, std::move(element));
+        view->emplace(string_ref(it->first), string_ref(it->second));
+      }
+      continue;
     }
-    auto it = storage->emplace(kv.first, std::move(value));
+    auto it = storage->emplace(kv.first, kv.second);
     view->emplace(string_ref(it->first), string_ref(it->second));
   }
 }
@@ -165,7 +195,7 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
 
   bool NextMessageSize(uint32_t* sz) override {
     assert(!finished_ && "NextMessageSize() called after Finish()");
-    // Matches upstream gRPC v1.82.0 ClientReader::NextMessageSize: non-blocking
+    // Matches upstream gRPC v1.85.4 ClientReader::NextMessageSize: non-blocking
     // upper bound equal to the channel's max_receive_message_size (returns true
     // even after EOF; returns false only for null out-param or lame reader).
     if (sz == nullptr || lame_status_.has_value() || !completion_) return false;
@@ -264,6 +294,68 @@ Channel::~Channel() {
   if (impl_) impl_->Shutdown();
 }
 
+namespace {
+
+grpc_connectivity_state ToGrpcState(egrpc::internal::ChannelImpl::ConnectivityState s) {
+  using CS = egrpc::internal::ChannelImpl::ConnectivityState;
+  switch (s) {
+    case CS::kIdle:
+      return GRPC_CHANNEL_IDLE;
+    case CS::kConnecting:
+      return GRPC_CHANNEL_CONNECTING;
+    case CS::kReady:
+      return GRPC_CHANNEL_READY;
+    case CS::kTransientFailure:
+      return GRPC_CHANNEL_TRANSIENT_FAILURE;
+    case CS::kShutdown:
+      return GRPC_CHANNEL_SHUTDOWN;
+  }
+  return GRPC_CHANNEL_SHUTDOWN;
+}
+
+// Bounded wait slice so a far-future (or "infinite") deadline never reaches
+// condition_variable::wait_until / sleep_until, where steady_clock::max()
+// overflows the underlying timespec conversion.
+constexpr std::chrono::hours kMaxWaitSlice{1};
+
+std::chrono::steady_clock::time_point NextSlice(std::chrono::steady_clock::time_point deadline) {
+  const auto now = std::chrono::steady_clock::now();
+  return deadline - now > kMaxWaitSlice ? now + kMaxWaitSlice : deadline;
+}
+
+}  // namespace
+
+grpc_connectivity_state Channel::GetState(bool try_to_connect) {
+  // Lame channels never change state; upstream reports TRANSIENT_FAILURE.
+  if (!impl_) return GRPC_CHANNEL_TRANSIENT_FAILURE;
+  const auto state = impl_->state();
+  if (try_to_connect && state == egrpc::internal::ChannelImpl::ConnectivityState::kIdle) {
+    impl_->RequestConnect();
+  }
+  return ToGrpcState(state);
+}
+
+bool Channel::WaitForStateChangeImpl(grpc_connectivity_state last_observed,
+                                     std::chrono::steady_clock::time_point deadline) {
+  for (;;) {
+    if (GetState(false) != last_observed) return true;
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    const auto slice = NextSlice(deadline);
+    if (!impl_) {
+      // Upstream lame channels: the state never changes, so wait out the
+      // deadline and report "no change".
+      std::this_thread::sleep_until(slice);
+      continue;
+    }
+    // ToGrpcState is a bijection, so waiting for a change from the core's
+    // current state is waiting for a change from last_observed; a change in
+    // between is caught by ChannelImpl comparing under its state lock.
+    const auto current = impl_->state();
+    if (ToGrpcState(current) != last_observed) return true;
+    if (impl_->WaitForStateChange(current, slice)) return true;
+  }
+}
+
 std::shared_ptr<Channel> Channel::FromImpl(std::unique_ptr<egrpc::internal::ChannelImpl> impl) {
   return std::shared_ptr<Channel>(
       new Channel(std::shared_ptr<egrpc::internal::ChannelImpl>(std::move(impl)), Status()));
@@ -298,7 +390,7 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
 
   (void)impl_->StartCall(egrpc::internal::CallMode::kUnary, method.name(), request,
                          std::move(metadata), deadline, call_id, completion,
-                         context->wait_for_ready_);
+                         context->wait_for_ready_, context->authority_);
   const egrpc::internal::CallCompletion::Result& result = completion->Wait();
   context->UnbindCancel();
   context->egrpc_status_is_local_ = (result.origin == egrpc::internal::StatusOrigin::kLocal);
@@ -342,7 +434,7 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
 
   (void)impl_->StartCall(egrpc::internal::CallMode::kServerStreaming, method.name(), request,
                          std::move(metadata), deadline, call_id, completion,
-                         context->wait_for_ready_);
+                         context->wait_for_ready_, context->authority_);
 
   const size_t max_recv = impl_->max_receive_message_size();
   const uint32_t max_recv_u32 = max_recv >= std::numeric_limits<uint32_t>::max()

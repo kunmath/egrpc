@@ -58,12 +58,19 @@ struct Http2SessionOptions {
   // read arrives within this window after the PING was sent.
   //
   // The 300 s default matches an unmodified upstream server's minimum ping
-  // interval without data, so first contact never GOAWAY-churns on
-  // too_many_pings. Cellular/NAT deployments that need 60 s must lower this
-  // explicitly AND coordinate the server's enforcement settings (§5.2).
+  // interval *with* active calls. Idle pings are off by default (like
+  // upstream clients): a default upstream server permits pings without calls
+  // only every 2 h and answers more frequent ones with GOAWAY(too_many_pings).
+  // Enabling permit_without_calls requires the server to opt in (§5.2).
   std::chrono::milliseconds keepalive_time{300000};
   std::chrono::milliseconds keepalive_timeout{20000};
-  bool keepalive_permit_without_calls = true;
+  bool keepalive_permit_without_calls = false;
+
+  // Bound on decoded metadata per HEADERS block (sum of name + value + 32 per
+  // entry, RFC 7541 accounting), advertised as SETTINGS_MAX_HEADER_LIST_SIZE.
+  // Matches upstream's 16 KiB hard limit; exceeding it fails the call with
+  // RESOURCE_EXHAUSTED without retaining the excess.
+  uint32_t max_header_list_size = 16 * 1024;
 };
 
 class Http2Session {
@@ -104,6 +111,12 @@ class Http2Session {
     // that frame — lets the owner finalize the RPC immediately even if the
     // request upload side has not finished sending END_STREAM yet.
     std::function<void()> on_response_end_stream;
+    // The peer sent RST_STREAM(error_code). Fires before on_close so the owner
+    // can tell a reset with NO_ERROR apart from a clean END_STREAM close.
+    std::function<void(uint32_t error_code)> on_peer_reset;
+    // A received HEADERS block exceeded max_header_list_size; the excess was
+    // discarded. The owner should fail the call and reset the stream.
+    std::function<void()> on_metadata_too_large;
     // Stream fully closed. error_code is the HTTP/2 error code
     // (0 = NO_ERROR); fires exactly once, after which no other hook runs.
     // Streams still open when the session is torn down do NOT get on_close —
@@ -199,6 +212,10 @@ class Http2Session {
   uint32_t remote_max_concurrent_streams() const;
 
   // --- Keepalive (§5.2) ----------------------------------------------------
+  // Call before submitting a stream while active_streams() == 0: with
+  // permit_without_calls=false the keepalive clock restarts at `now` on the
+  // 0 → 1 transition instead of firing immediately after a long idle gap.
+  void OnCallsStarting(TimePoint now);
   // When the owner's keepalive timer should next fire, given current state:
   //   - ping outstanding → ping_sent_time + keepalive_timeout
   //   - otherwise        → last_read_time + keepalive_time
@@ -250,6 +267,10 @@ class Http2Session {
     HeaderList pending_headers;  // filled by on_header, drained on frame end
     bool manual_flow_control = false;
     bool final_response_headers_seen = false;
+    // Decoded size of the HEADERS block being accumulated, and whether it
+    // overflowed max_header_list_size.
+    size_t pending_header_bytes = 0;
+    bool header_overflow = false;
     // Exact count of received DATA payload bytes not yet released via
     // ConsumeStream(). Subtracted from nghttp2's effective recv_data_length to
     // compute exact returnable credit (popped payload + unacked padding).

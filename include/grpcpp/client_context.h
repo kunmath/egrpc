@@ -50,6 +50,12 @@ class ClientContext {
   void set_wait_for_ready(bool wait_for_ready) { wait_for_ready_ = wait_for_ready; }
   bool wait_for_ready() const { return wait_for_ready_; }
 
+  // Overrides the :authority pseudo-header for this call only (default: the
+  // channel's authority — GRPC_ARG_DEFAULT_AUTHORITY, else host:port). It
+  // does not change TLS SNI or certificate verification. Set before the RPC
+  // starts.
+  void set_authority(const std::string& authority) { authority_ = authority; }
+
   // Requests cancellation of this RPC (design §5.6, §5.7). Thread-safe and
   // idempotent; legal before the call begins or concurrently from another
   // thread while the call is in flight. Copying the shared_ptr hook under
@@ -113,6 +119,7 @@ class ClientContext {
   bool egrpc_status_is_local_ = false;
   bool egrpc_initial_metadata_received_ = false;
   std::multimap<std::string, std::string> send_initial_metadata_;
+  std::string authority_;  // empty = channel default
 
   // Received metadata storage + views into it. multimap nodes are stable,
   // so the views never dangle.

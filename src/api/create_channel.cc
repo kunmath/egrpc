@@ -1,17 +1,20 @@
 // egrpc grpcpp shim — grpc::CreateChannel / CreateCustomChannel (design
-// §4.5). Maps credentials onto TlsConfig and the honored ChannelArguments
-// (keepalive §5.2, reconnect backoff §5.3, max message sizes, primary
-// user-agent) onto ChannelOptions; everything unsupported yields a lame
+// §4.5). Maps credentials (root CAs, in-memory mTLS identity) onto TlsConfig
+// and the honored ChannelArguments (keepalive §5.2, reconnect backoff §5.3,
+// max message sizes, primary user-agent, default authority, SSL target name
+// override) onto ChannelOptions / TlsConfig; everything unsupported yields a lame
 // channel with a descriptive status instead of failing at call time with
 // less context.
 
 #include <grpcpp/create_channel.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "api/create_channel_internal.h"
 #include "api/target_parse.h"
 #include "core/channel_impl.h"
 
@@ -65,41 +68,47 @@ bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* 
   return true;
 }
 
-}  // namespace internal
-}  // namespace egrpc
+namespace {
 
-namespace grpc {
-
-std::shared_ptr<Channel> CreateCustomChannel(const std::string& target,
-                                             const std::shared_ptr<ChannelCredentials>& creds,
-                                             const ChannelArguments& args) {
-  if (!creds) {
-    return Channel::Lame(Status(StatusCode::INVALID_ARGUMENT, "null channel credentials"));
+bool HasControlChar(const std::string& s) {
+  for (const char c : s) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7f) return true;
   }
+  return false;
+}
+
+}  // namespace
+
+grpc::Status BuildShimChannelSetup(const std::string& target,
+                                   const std::shared_ptr<grpc::ChannelCredentials>& creds,
+                                   const grpc::ChannelArguments& args, ShimChannelSetup* out) {
+  using grpc::Status;
+  using grpc::StatusCode;
+  if (!creds) return Status(StatusCode::INVALID_ARGUMENT, "null channel credentials");
   if (!creds->egrpc_secure()) {
-    return Channel::Lame(Status(StatusCode::UNIMPLEMENTED,
-                                "insecure channels are not supported (egrpc v0.1 is TLS-only)"));
+    return Status(StatusCode::UNIMPLEMENTED,
+                  "insecure channels are not supported (egrpc v0.1 is TLS-only)");
   }
-  const SslCredentialsOptions& ssl = creds->egrpc_ssl_options();
-  if (!ssl.pem_private_key.empty() || !ssl.pem_cert_chain.empty()) {
-    return Channel::Lame(
-        Status(StatusCode::UNIMPLEMENTED,
-               "in-memory mTLS client identity is not supported yet (egrpc v0.1)"));
-  }
-
-  std::string host;
-  uint16_t port = 0;
-  if (!egrpc::internal::ParseChannelTarget(target, &host, &port)) {
-    return Channel::Lame(
-        Status(StatusCode::INVALID_ARGUMENT, "unsupported channel target: " + target));
+  const grpc::SslCredentialsOptions& ssl = creds->egrpc_ssl_options();
+  if (ssl.pem_private_key.empty() != ssl.pem_cert_chain.empty()) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "SslCredentialsOptions pem_private_key and pem_cert_chain must be set together");
   }
 
-  egrpc::internal::TlsConfig tls;
+  if (!ParseChannelTarget(target, &out->host, &out->port)) {
+    return Status(StatusCode::INVALID_ARGUMENT, "unsupported channel target: " + target);
+  }
+
+  TlsConfig& tls = out->tls;
   tls.ca_bundle_pem = ssl.pem_root_certs;  // empty ⇒ system trust store
+  tls.client_cert_chain_pem = ssl.pem_cert_chain;
+  tls.client_key_pem = ssl.pem_private_key;
 
   // Honored args (design §4.5): keepalive (§5.2), reconnect backoff (§5.3),
-  // max message sizes, primary user-agent. Everything else is accepted and ignored.
-  egrpc::internal::ChannelOptions options;
+  // max message sizes, primary user-agent, default authority, SSL target
+  // name override. Everything else is accepted and ignored.
+  ChannelOptions& options = out->options;
   const auto& ints = args.egrpc_ints();
   auto int_arg = [&ints](const char* key) -> const int* {
     auto it = ints.find(key);
@@ -125,21 +134,72 @@ std::shared_ptr<Channel> CreateCustomChannel(const std::string& target,
   if (const int* v = int_arg(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS); v && *v > 0) {
     options.max_reconnect_backoff = std::chrono::milliseconds(*v);
   }
-  // Upstream's -1 means "unlimited"; egrpc keeps its bounded default
-  // instead — the receive scanner needs a bound (design §4.3).
-  if (const int* v = int_arg(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH); v && *v > 0) {
+  // 0 is a real zero limit (only empty messages pass). Upstream's -1 means
+  // "unlimited": for sends that is egrpc's default; for receives egrpc keeps
+  // its bounded default instead — the receive scanner needs a bound (design
+  // §4.3).
+  if (const int* v = int_arg(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH); v && *v >= 0) {
     options.max_receive_message_size = static_cast<size_t>(*v);
   }
-  if (const int* v = int_arg(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH); v && *v > 0) {
+  if (const int* v = int_arg(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH); v && *v >= 0) {
     options.max_send_message_size = static_cast<size_t>(*v);
   }
-  const auto& strings = args.egrpc_strings();
-  if (auto it = strings.find(GRPC_ARG_PRIMARY_USER_AGENT); it != strings.end()) {
-    options.user_agent_prefix = it->second;
-  }
 
-  return Channel::FromImpl(
-      std::make_unique<egrpc::internal::ChannelImpl>(host, port, std::move(tls), options));
+  const auto& strings = args.egrpc_strings();
+  auto string_arg = [&strings](const char* key) -> const std::string* {
+    auto it = strings.find(key);
+    return it == strings.end() ? nullptr : &it->second;
+  };
+  if (const std::string* v = string_arg(GRPC_ARG_PRIMARY_USER_AGENT)) {
+    if (HasControlChar(*v)) {
+      return Status(StatusCode::INVALID_ARGUMENT,
+                    "invalid channel argument " GRPC_ARG_PRIMARY_USER_AGENT
+                    ": user-agent prefix must not contain ASCII control characters");
+    }
+    options.user_agent_prefix = *v;
+  }
+  const std::string* authority = string_arg(GRPC_ARG_DEFAULT_AUTHORITY);
+  const std::string* name_override = string_arg(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG);
+  if (authority != nullptr && HasControlChar(*authority)) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "invalid channel argument " GRPC_ARG_DEFAULT_AUTHORITY
+                  ": authority must not contain ASCII control characters");
+  }
+  if (name_override != nullptr && HasControlChar(*name_override)) {
+    return Status(StatusCode::INVALID_ARGUMENT,
+                  "invalid channel argument " GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
+                  ": name must not contain ASCII control characters");
+  }
+  if (name_override != nullptr) {
+    tls.server_name_override = *name_override;
+  } else if (authority != nullptr && !authority->empty()) {
+    // Upstream builds the security connector from the default authority, so
+    // it is also the SNI / certificate name unless an override is given.
+    tls.server_name_override = AuthorityHost(*authority);
+  }
+  // Upstream: the SSL target name override also becomes the default
+  // :authority unless GRPC_ARG_DEFAULT_AUTHORITY is set explicitly.
+  if (authority != nullptr && !authority->empty()) {
+    options.default_authority = *authority;
+  } else if (name_override != nullptr) {
+    options.default_authority = *name_override;
+  }
+  return Status();
+}
+
+}  // namespace internal
+}  // namespace egrpc
+
+namespace grpc {
+
+std::shared_ptr<Channel> CreateCustomChannel(const std::string& target,
+                                             const std::shared_ptr<ChannelCredentials>& creds,
+                                             const ChannelArguments& args) {
+  egrpc::internal::ShimChannelSetup setup;
+  Status status = egrpc::internal::BuildShimChannelSetup(target, creds, args, &setup);
+  if (!status.ok()) return Channel::Lame(std::move(status));
+  return Channel::FromImpl(std::make_unique<egrpc::internal::ChannelImpl>(
+      setup.host, setup.port, std::move(setup.tls), std::move(setup.options)));
 }
 
 std::shared_ptr<Channel> CreateChannel(const std::string& target,

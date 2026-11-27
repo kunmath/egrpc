@@ -14,7 +14,9 @@
 //       [--keepalive-time-ms N] [--keepalive-timeout-ms N]
 //       [--goaway-drain-ms N] [--shutdown-timeout-ms N] [--deadline-ms N]
 //       [--wait-ms N] [--cancel-after-ms N] [--addr-ports P1,P2,...]
-//       [--payload-bytes N]
+//       [--payload-bytes N] [--permit-without-calls 0|1]
+//       [--wait-for-ready 0|1] [--gap-ms N] [--paths P1,P2,...]
+//       [--request-bytes N] [--post-wait-ms N]
 //
 // MODE: reconnect_after_drop | reconnect_after_restart |
 //       wait_for_ready_matrix | wait_for_ready_late_server |
@@ -24,7 +26,8 @@
 //       cancel_origin_check | precancel_local_origin |
 //       tls_addr_fallback | shutdown_active_and_outliving_reader |
 //       shutdown_blackhole | shutdown_large_outbound | shutdown_hung_dns |
-//       shutdown_graceful_goaway
+//       shutdown_graceful_goaway | call_loop | unary_paths |
+//       multi_addr_prefers_last | multi_addr_once
 //
 // Output: line-buffered KEY=VALUE lines on stdout (status codes are numeric
 // gRPC codes, origins are "local" / "server"), ending with DONE=1. Exit 0 when
@@ -97,6 +100,12 @@ struct Args {
   int cancel_after_ms = 150;
   std::vector<uint16_t> addr_ports;        // tls_addr_fallback: 127.0.0.1 ports, in order
   size_t payload_bytes = 2 * 1024 * 1024;  // shutdown_large_outbound request size
+  bool permit_without_calls = false;       // ChannelOptions::http2 keepalive idle pings
+  bool wait_for_ready = false;             // call_loop
+  int gap_ms = 0;                          // call_loop: pause between calls
+  std::vector<std::string> paths;          // unary_paths: one call per path, in order
+  size_t request_bytes = 0;                // unary_paths: 0 = plain Point request
+  int post_wait_ms = 0;                    // keepalive_*: idle after call 2
 };
 
 int64_t MsBetween(Clock::time_point from, Clock::time_point to) {
@@ -184,6 +193,7 @@ ChannelOptions MakeOptions(const Args& a) {
   o.ready_stability_threshold = milliseconds(a.ready_stability_ms);
   o.http2.keepalive_time = milliseconds(a.keepalive_time_ms);
   o.http2.keepalive_timeout = milliseconds(a.keepalive_timeout_ms);
+  o.http2.keepalive_permit_without_calls = a.permit_without_calls;
   o.goaway_drain_timeout = milliseconds(a.goaway_drain_ms);
   o.shutdown_timeout = milliseconds(a.shutdown_timeout_ms);
   return o;
@@ -198,6 +208,28 @@ std::unique_ptr<ChannelImpl> MakeChannel(const Args& a, ChannelOptions opts) {
 CallCompletion::Result Unary(ChannelImpl& ch, int deadline_ms, bool wait_for_ready,
                              const std::string& path = kGetFeature) {
   return ch.UnaryCall(path, PointBytes(), {}, DeadlineIn(deadline_ms), wait_for_ready);
+}
+
+// Field 1 (latitude, varint) followed by a huge unknown length-delimited
+// field: still a parseable Point, but ~`payload_bytes` on the wire.
+std::string BigPointBytes(size_t payload_bytes) {
+  std::string big = PointBytes();
+  big.push_back(static_cast<char>((15 << 3) | 2));  // field 15, wire type 2
+  size_t n = payload_bytes;
+  while (n >= 0x80) {
+    big.push_back(static_cast<char>((n & 0x7f) | 0x80));
+    n >>= 7;
+  }
+  big.push_back(static_cast<char>(n));
+  big.append(payload_bytes, 'x');
+  return big;
+}
+
+// Status message with newlines flattened so it fits one KEY=VALUE line.
+std::string OneLine(std::string s) {
+  std::replace(s.begin(), s.end(), '\n', ' ');
+  std::replace(s.begin(), s.end(), '\r', ' ');
+  return s.empty() ? "-" : s;
 }
 
 std::string ReadFile(const std::string& path) {
@@ -275,6 +307,7 @@ int RunReconnectAfterRestart(const Args& a) {
     ch->Shutdown();
     return 1;
   }
+  std::printf("STATE_BEFORE_CALL2=%s\n", StateName(ch->state()));
   std::printf("CONNECT_ATTEMPTS_BEFORE_CALL2=%llu\n",
               static_cast<unsigned long long>(ch->connect_attempts()));
   PrintResult("CALL2", Unary(*ch, a.deadline_ms, /*wait_for_ready=*/true));
@@ -365,7 +398,8 @@ int RunShimWaitForReadyReconnect(const Args& a) {
     std::printf("CALL1_LOCAL=%d\n", ctx.egrpc_status_is_local() ? 1 : 0);
   }
   {
-    // Fail-fast control while the channel sits in reconnect backoff.
+    // Fail-fast call right after the READY connection was lost (gRFC A62:
+    // the channel is IDLE, not in backoff, and reconnects for this call).
     grpc::ClientContext ctx;
     ctx.set_deadline(std::chrono::system_clock::now() + milliseconds(a.deadline_ms));
     routeguide::Feature f;
@@ -374,6 +408,7 @@ int RunShimWaitForReadyReconnect(const Args& a) {
     std::printf("CALLFF_STATUS=%d\n", static_cast<int>(s.error_code()));
     std::printf("CALLFF_LOCAL=%d\n", ctx.egrpc_status_is_local() ? 1 : 0);
     std::printf("CALLFF_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+    std::printf("CALLFF_NAME=%s\n", f.name().empty() ? "-" : f.name().c_str());
   }
   {
     grpc::ClientContext ctx;
@@ -467,6 +502,8 @@ int RunKeepaliveTooManyPings(const Args& a) {
   std::printf("CONNECT_ATTEMPTS_BEFORE_CALL2=%llu\n",
               static_cast<unsigned long long>(ch->connect_attempts()));
   PrintResult("CALL2", Unary(*ch, a.deadline_ms, /*wait_for_ready=*/true));
+  // Optional idle period on the replacement connection (keepalive spacing).
+  if (a.post_wait_ms > 0) std::this_thread::sleep_for(milliseconds(a.post_wait_ms));
   std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
   ch->Shutdown();
   return 0;
@@ -679,17 +716,7 @@ int RunShutdownLargeOutbound(const Args& a) {
   hs.completion->WaitForInitialMetadata();
   std::printf("INITIAL_METADATA=1\n");
 
-  // Field 1 (latitude, varint) followed by a huge unknown length-delimited
-  // field: still a parseable Point, but `payload_bytes` on the wire.
-  std::string big = PointBytes();
-  big.push_back(static_cast<char>((15 << 3) | 2));  // field 15, wire type 2
-  size_t n = a.payload_bytes;
-  while (n >= 0x80) {
-    big.push_back(static_cast<char>((n & 0x7f) | 0x80));
-    n >>= 7;
-  }
-  big.push_back(static_cast<char>(n));
-  big.append(a.payload_bytes, 'x');
+  std::string big = BigPointBytes(a.payload_bytes);
   std::printf("REQUEST_BYTES=%zu\n", big.size());
 
   auto hu = ch->StartCall(CallMode::kUnary, kGetFeature, std::move(big));
@@ -981,6 +1008,139 @@ int RunShutdownGracefulGoaway(const Args& a) {
   return 0;
 }
 
+// --- Call loops / status edge cases / multi-address ---------------------------
+
+// Issues unary GetFeature calls back to back (fail-fast unless
+// --wait-for-ready 1, each with --deadline-ms, --gap-ms apart) for --wait-ms.
+int RunCallLoop(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  const auto t0 = Clock::now();
+  int calls = 0;
+  int ok = 0;
+  int failures = 0;
+  std::string first_failure = "-";
+  int first_failure_code = -1;
+  int64_t first_failure_ms = -1;
+  while (MsSince(t0) < a.wait_ms) {
+    const auto r = Unary(*ch, a.deadline_ms, a.wait_for_ready);
+    ++calls;
+    if (r.code == StatusCode::kOk) {
+      ++ok;
+    } else {
+      if (failures == 0) {
+        first_failure = OneLine(r.message);
+        first_failure_code = Code(r);
+        first_failure_ms = MsSince(t0);
+      }
+      ++failures;
+    }
+    if (a.gap_ms > 0) std::this_thread::sleep_for(milliseconds(a.gap_ms));
+  }
+  std::printf("CALLS=%d\n", calls);
+  std::printf("OK_CALLS=%d\n", ok);
+  std::printf("FAILURES=%d\n", failures);
+  std::printf("FIRST_FAILURE_STATUS=%d\n", first_failure_code);
+  std::printf("FIRST_FAILURE_MS=%lld\n", static_cast<long long>(first_failure_ms));
+  std::printf("FIRST_FAILURE_MESSAGE=%s\n", first_failure.c_str());
+  std::printf("STATE_AT_END=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// One fail-fast unary call per --paths entry, in order, on one channel. The
+// request is a plain Point, or ~--request-bytes when > 0.
+int RunUnaryPaths(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  int i = 0;
+  for (const std::string& path : a.paths) {
+    ++i;
+    const std::string prefix = "CALL" + std::to_string(i);
+    std::string request = a.request_bytes > 0 ? BigPointBytes(a.request_bytes) : PointBytes();
+    const auto t = Clock::now();
+    const auto r = ch->UnaryCall(path, std::move(request), {}, DeadlineIn(a.deadline_ms));
+    const int64_t elapsed = MsSince(t);
+    PrintResult(prefix.c_str(), r);
+    std::printf("%s_ELAPSED_MS=%lld\n", prefix.c_str(), static_cast<long long>(elapsed));
+    std::printf("%s_MESSAGE=%s\n", prefix.c_str(), OneLine(r.message).c_str());
+  }
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  const auto t = Clock::now();
+  ch->Shutdown();
+  std::printf("SHUTDOWN_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  return 0;
+}
+
+// Resolver returns 127.0.0.1:<each --addr-ports entry>, in order. Call 1
+// must connect via a later address; once the server drops that connection
+// (channel IDLE), call 2 must reconnect to the address that worked first.
+// Resolver returning 127.0.0.1:<each --addr-ports entry>, in order; counts
+// lookups in `*resolves`.
+egrpc::internal::DnsResolver::ResolveFn AddrPortsResolver(
+    const Args& a, std::shared_ptr<std::atomic<int>> resolves) {
+  using egrpc::internal::ResolvedAddress;
+  using egrpc::internal::ResolveResult;
+  std::vector<ResolvedAddress> addrs;
+  for (uint16_t port : a.addr_ports) {
+    ResolvedAddress ra;
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::memcpy(&ra.addr, &sin, sizeof(sin));
+    ra.len = sizeof(sin);
+    addrs.push_back(ra);
+  }
+  return [addrs, resolves](const std::string&, uint16_t) {
+    resolves->fetch_add(1);
+    ResolveResult r;
+    r.addresses = addrs;
+    return r;
+  };
+}
+
+// One fail-fast unary call over the --addr-ports resolver.
+int RunMultiAddrOnce(const Args& a) {
+  auto resolves = std::make_shared<std::atomic<int>>(0);
+  ChannelOptions opts = MakeOptions(a);
+  opts.resolve_fn = AddrPortsResolver(a, resolves);
+  auto ch = MakeChannel(a, std::move(opts));
+  const auto t = Clock::now();
+  const auto r = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  PrintResult("CALL1", r);
+  std::printf("CALL1_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL1_MESSAGE=%s\n", OneLine(r.message).c_str());
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  std::printf("RESOLVES=%d\n", resolves->load());
+  ch->Shutdown();
+  return 0;
+}
+
+int RunMultiAddrPrefersLast(const Args& a) {
+  auto resolves = std::make_shared<std::atomic<int>>(0);
+  ChannelOptions opts = MakeOptions(a);
+  opts.resolve_fn = AddrPortsResolver(a, resolves);
+  auto ch = MakeChannel(a, std::move(opts));
+  auto t = Clock::now();
+  const auto r1 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  PrintResult("CALL1", r1);
+  std::printf("CALL1_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL1_MESSAGE=%s\n", OneLine(r1.message).c_str());
+  const bool lost = PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; },
+                              milliseconds(5000));
+  std::printf("CONNECTION_LOST=%d\n", lost ? 1 : 0);
+  std::printf("STATE_BEFORE_CALL2=%s\n", StateName(ch->state()));
+  t = Clock::now();
+  const auto r2 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  PrintResult("CALL2", r2);
+  std::printf("CALL2_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL2_MESSAGE=%s\n", OneLine(r2.message).c_str());
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  std::printf("RESOLVES=%d\n", resolves->load());
+  ch->Shutdown();
+  return 0;
+}
+
 bool ParseArgs(int argc, char** argv, Args* a) {
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
@@ -1031,6 +1191,22 @@ bool ParseArgs(int argc, char** argv, Args* a) {
       }
     } else if (flag == "--payload-bytes") {
       a->payload_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10));
+    } else if (flag == "--permit-without-calls") {
+      a->permit_without_calls = std::atoi(v) != 0;
+    } else if (flag == "--wait-for-ready") {
+      a->wait_for_ready = std::atoi(v) != 0;
+    } else if (flag == "--gap-ms") {
+      a->gap_ms = std::atoi(v);
+    } else if (flag == "--paths") {
+      std::stringstream ss(v);
+      std::string item;
+      while (std::getline(ss, item, ',')) {
+        if (!item.empty()) a->paths.push_back(item);
+      }
+    } else if (flag == "--post-wait-ms") {
+      a->post_wait_ms = std::atoi(v);
+    } else if (flag == "--request-bytes") {
+      a->request_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10));
     } else {
       std::fprintf(stderr, "unknown flag: %s\n", flag.c_str());
       return false;
@@ -1069,6 +1245,10 @@ int main(int argc, char** argv) {
       {"shutdown_large_outbound", RunShutdownLargeOutbound},
       {"shutdown_hung_dns", RunShutdownHungDns},
       {"shutdown_graceful_goaway", RunShutdownGracefulGoaway},
+      {"call_loop", RunCallLoop},
+      {"unary_paths", RunUnaryPaths},
+      {"multi_addr_prefers_last", RunMultiAddrPrefersLast},
+      {"multi_addr_once", RunMultiAddrOnce},
   };
   for (const auto& m : kModes) {
     if (a.mode == m.first) {

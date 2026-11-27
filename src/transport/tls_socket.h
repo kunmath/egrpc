@@ -35,6 +35,16 @@ struct TlsConfig {
   std::string client_cert_path;
   std::string client_key_path;
 
+  // Optional in-memory mTLS client identity (both or neither): the leaf
+  // certificate followed by any intermediates, and its unencrypted private
+  // key. Mutually exclusive with the path variant above.
+  std::string client_cert_chain_pem;
+  std::string client_key_pem;
+
+  // When non-empty, used instead of the connect host for SNI and certificate
+  // hostname/IP verification (GRPC_SSL_TARGET_NAME_OVERRIDE_ARG).
+  std::string server_name_override;
+
   // TEST RIGS ONLY: skips certificate chain and hostname verification.
   // Never set this in production code paths.
   bool insecure_skip_verify_for_testing_only = false;
@@ -70,7 +80,8 @@ class TlsSocket {
   // are fallbacks tried on TCP connect failure and on TLS handshake / ALPN
   // failure (fd() may then change; owners must re-watch it). When every
   // address fails, the most informative TLS/ALPN error seen is reported. `host` is used for SNI and
-  // certificate hostname verification. Returns false and sets state kFailed
+  // certificate hostname verification unless config.server_name_override is
+  // set. Returns false and sets state kFailed
   // on immediate failure (empty address list, socket creation, or CA/cert
   // config errors). This is the overload M6's ChannelImpl uses.
   bool StartConnect(const std::string& host, const std::vector<ResolvedAddress>& addresses,
@@ -102,6 +113,28 @@ class TlsSocket {
   // operation (including SSL_shutdown) on it, so the close is abortive.
   void Close(bool graceful = true);
 
+  // Abandons the current address attempt (e.g. on a per-address connect
+  // timeout): records `reason` as the attempt's failure, tears down only
+  // this attempt's SSL* and fd (the SSL_CTX and remaining addresses
+  // survive), and moves to the next address, exactly like a TLS handshake
+  // failure. fd() changes; owners must re-watch it. Returns kWantWrite /
+  // kWantRead / kOk for the next attempt's progress, or kError (state
+  // kFailed) when no address remains. Valid only in kTcpConnecting or
+  // kTlsHandshake; otherwise returns kError without changing state.
+  IoStatus SkipToNextAddress(const std::string& reason);
+
+  // Usable addresses accepted by StartConnect (0 before it and after
+  // Fail/Close).
+  size_t address_count() const { return addresses_.size(); }
+  // Addresses not yet tried, excluding the one currently being attempted.
+  // Whether the verified peer certificate also covers `host` (DNS name or IP
+  // literal), for per-call :authority overrides (upstream check_call_host).
+  // Always true when verification is disabled.
+  bool PeerMatchesHost(const std::string& host) const;
+  // The name used for SNI and certificate verification.
+  const std::string& tls_name() const { return tls_name_; }
+  size_t remaining_addresses() const { return addresses_.size() - next_address_; }
+
   int fd() const { return fd_; }
   State state() const { return state_; }
   // Human-readable failure detail (valid in kFailed).
@@ -111,6 +144,7 @@ class TlsSocket {
 
  private:
   bool CreateSslContext(const TlsConfig& config);
+  bool LoadClientIdentityPem(const TlsConfig& config);
   // Opens a non-blocking socket to addresses_[next_address_] and starts
   // connect(); advances next_address_. Returns false when out of addresses.
   bool TryNextAddress();
@@ -128,7 +162,8 @@ class TlsSocket {
   int fd_ = -1;
   SSL_CTX* ssl_ctx_ = nullptr;
   SSL* ssl_ = nullptr;
-  std::string host_;  // for SNI + hostname verification
+  std::string host_;      // connect host (error messages)
+  std::string tls_name_;  // SNI + hostname verification (host_ or override)
   bool verify_peer_ = true;
   std::string error_;
   // Last TLS handshake/ALPN failure across fallback addresses; preferred
@@ -141,6 +176,9 @@ class TlsSocket {
   std::vector<socklen_t> address_lens_;
   size_t next_address_ = 0;
 };
+
+// Host part of an :authority value ("host", "host:port", "[v6]:port").
+std::string AuthorityHost(const std::string& authority);
 
 }  // namespace internal
 }  // namespace egrpc

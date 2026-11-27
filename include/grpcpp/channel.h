@@ -6,6 +6,7 @@
 #include <grpcpp/impl/channel_interface.h>
 #include <grpcpp/support/status.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -26,6 +27,13 @@ class RpcMethod;
 class Channel final : public ChannelInterface {
  public:
   ~Channel() override;
+
+  // Upstream connectivity API (design §4.4 FSM mapped 1:1 onto
+  // grpc_connectivity_state). A lame channel (invalid target, unsupported
+  // credentials, ...) reports GRPC_CHANNEL_TRANSIENT_FAILURE forever and its
+  // WaitForStateChange() simply waits out the deadline, exactly like
+  // upstream's lame channels.
+  grpc_connectivity_state GetState(bool try_to_connect) override;
 
   // --- egrpc shim internal, not upstream API -------------------------------
   // The funnel BlockingUnaryCall ends in: sends the context's metadata and
@@ -49,6 +57,9 @@ class Channel final : public ChannelInterface {
 
  private:
   Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status);
+
+  bool WaitForStateChangeImpl(grpc_connectivity_state last_observed,
+                              std::chrono::steady_clock::time_point deadline) override;
 
   // Shared internally with weak_ptrs held by active ClientReaders and
   // ClientContext TryCancel hooks so readers can safely outlive Channel (§5.7).

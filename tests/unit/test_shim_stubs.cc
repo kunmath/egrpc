@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -165,5 +166,14 @@ TEST_SUITE("shim_stubs") {
     CHECK(ref.max_size() == storage.size());  // upstream v1.82 parity
     CHECK(ref.starts_with("hello"));
     CHECK(ref.find('w') == 6);
+  }
+
+  TEST_CASE("string_ref operator<< handles null/empty refs and embedded NULs") {
+    std::ostringstream os;
+    os << grpc::string_ref() << "|" << grpc::string_ref("", 0) << "|";
+    const std::string with_nul("a\0b", 3);
+    os << grpc::string_ref(with_nul);
+    CHECK(os.good());
+    CHECK(os.str() == std::string("||a\0b", 5));
   }
 }

@@ -37,7 +37,10 @@ struct ChannelConfig {
   uint32_t max_concurrent_streams = 8;
   std::chrono::milliseconds keepalive_time{300000};
   std::chrono::milliseconds keepalive_timeout{20000};
-  bool keepalive_permit_without_calls = true;
+  // Off by default, like upstream clients: a default upstream server permits
+  // pings without active calls only every 2 h and answers more frequent ones
+  // with GOAWAY(too_many_pings). Enable only if the server opts in (§5.2).
+  bool keepalive_permit_without_calls = false;
 
   // --- Backoff & timeouts (§4.2, §5.3, §5.7) -------------------------------
   // Per-attempt connect deadline (unified with gRPC's MIN_CONNECT_TIMEOUT).

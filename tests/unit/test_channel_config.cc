@@ -35,7 +35,6 @@ void CheckDefaultsExceptKeepalive(const egrpc::ChannelConfig& c) {
   CHECK_FALSE(c.insecure_skip_verify_for_testing_only);
   CHECK(c.max_concurrent_streams == 8u);
   CHECK(c.keepalive_timeout == milliseconds(20000));
-  CHECK(c.keepalive_permit_without_calls);
   CHECK(c.connect_timeout == milliseconds(20000));
   CHECK(c.initial_reconnect_backoff == milliseconds(1000));
   CHECK(c.reconnect_backoff_multiplier == doctest::Approx(1.6));
@@ -125,6 +124,9 @@ TEST_SUITE("channel_config") {
   TEST_CASE("defaults match the spec and validate") {
     egrpc::ChannelConfig c;
     CHECK(c.keepalive_time == milliseconds(300000));
+    // Off by default like upstream clients: a default server GOAWAYs idle
+    // pings more frequent than every 2 h with too_many_pings.
+    CHECK_FALSE(c.keepalive_permit_without_calls);
     CheckDefaultsExceptKeepalive(c);
     std::string err;
     CHECK(c.Validate(&err));
@@ -134,6 +136,8 @@ TEST_SUITE("channel_config") {
   TEST_CASE("CellularProfile sets 60 s keepalive and preserves other defaults") {
     const egrpc::ChannelConfig c = egrpc::ChannelConfig::CellularProfile();
     CHECK(c.keepalive_time == milliseconds(60000));
+    // The cellular profile opts in to idle pings (NAT keepalive).
+    CHECK(c.keepalive_permit_without_calls);
     CheckDefaultsExceptKeepalive(c);
     CHECK(c.Validate());
   }

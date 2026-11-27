@@ -83,6 +83,12 @@ class RouteGuideTestServer:
             CA (mTLS).
         server_generation: instance number reported by ListFeatures mode 7
             (initial metadata "egrpc-gen" and Feature.location.longitude).
+        server_options: extra grpc.server() channel options, a sequence of
+            (key, value) pairs (e.g. grpc.max_connection_age_ms).
+
+    ``peers`` lists the distinct ``context.peer()`` strings seen by
+    GetFeature (one per client connection, since each connection uses its own
+    ephemeral port).
     """
 
     def __init__(
@@ -93,6 +99,7 @@ class RouteGuideTestServer:
         port=0,
         root_ca_file=None,
         server_generation=0,
+        server_options=(),
     ):
         self._certfile = certfile
         self._keyfile = keyfile
@@ -100,6 +107,9 @@ class RouteGuideTestServer:
         self._requested_port = port
         self._root_ca_file = root_ca_file
         self.server_generation = server_generation
+        self._server_options = list(server_options)
+        self._peer_lock = threading.Lock()
+        self._peers = []
         self._attempt_lock = threading.Lock()
         self._attempts = {}
         self._server = None
@@ -114,6 +124,16 @@ class RouteGuideTestServer:
     def cancelled_calls(self):
         with self._cancel_lock:
             return self._cancelled_calls
+
+    @property
+    def peers(self):
+        with self._peer_lock:
+            return list(self._peers)
+
+    def _record_peer(self, peer):
+        with self._peer_lock:
+            if peer not in self._peers:
+                self._peers.append(peer)
 
     def reset_cancellations(self):
         with self._cancel_lock:
@@ -142,6 +162,7 @@ class RouteGuideTestServer:
 
         class _RouteGuideServicer(pb2_grpc.RouteGuideServicer):
             def GetFeature(self, request, context):
+                server_obj._record_peer(context.peer())
                 lat = request.latitude
                 lon = request.longitude
 
@@ -420,6 +441,7 @@ class RouteGuideTestServer:
             options.append(
                 ("grpc.max_concurrent_streams", int(self._max_concurrent_streams))
             )
+        options.extend(self._server_options)
         self._server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=16), options=options
         )

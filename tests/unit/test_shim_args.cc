@@ -10,11 +10,13 @@
 // network is needed: the channel stays IDLE and never resolves/connects).
 
 #include <atomic>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
 
 #include "api/client_stream_raw_internal.h"
+#include "api/create_channel_internal.h"
 #include "core/call_state.h"
 #include "core/channel_impl.h"
 #include "doctest/doctest.h"
@@ -45,6 +47,16 @@ const grpc::internal::RpcMethod kStreamMethod("/test.Svc/Stream",
 // never get as far as resolving or connecting anyway.
 std::shared_ptr<grpc::Channel> MakeIdleChannel() {
   return grpc::CreateChannel("127.0.0.1:1", grpc::SslCredentials(grpc::SslCredentialsOptions{}));
+}
+
+std::shared_ptr<grpc::ChannelCredentials> DefaultSsl() {
+  return grpc::SslCredentials(grpc::SslCredentialsOptions{});
+}
+
+grpc::Status Setup(const grpc::ChannelArguments& args, egrpc::internal::ShimChannelSetup* out,
+                   std::shared_ptr<grpc::ChannelCredentials> creds = DefaultSsl(),
+                   const std::string& target = "127.0.0.1:1") {
+  return egrpc::internal::BuildShimChannelSetup(target, creds, args, out);
 }
 
 }  // namespace
@@ -231,5 +243,184 @@ TEST_SUITE("shim_args") {
     CHECK(impl->max_active_calls() == 0u);
     channel.reset();  // ~Channel shuts down and joins the EventThread
     CHECK(resolves->load() == 0);
+  }
+
+  TEST_CASE("ChannelArguments authority/override keys use upstream channel-arg names") {
+    CHECK(std::string(GRPC_ARG_DEFAULT_AUTHORITY) == "grpc.default_authority");
+    CHECK(std::string(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG) == "grpc.ssl_target_name_override");
+    grpc::ChannelArguments args;
+    args.SetSslTargetNameOverride("foo.test.example");
+    REQUIRE(args.egrpc_strings().count(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG) == 1u);
+    CHECK(args.egrpc_strings().at(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG) == "foo.test.example");
+  }
+
+  TEST_CASE("CreateCustomChannel setup: defaults with no args") {
+    egrpc::internal::ShimChannelSetup setup;
+    const grpc::Status s = Setup(grpc::ChannelArguments(), &setup);
+    REQUIRE(s.ok());
+    CHECK(setup.host == "127.0.0.1");
+    CHECK(setup.port == 1);
+    const egrpc::internal::ChannelOptions defaults;
+    CHECK(setup.options.max_receive_message_size == defaults.max_receive_message_size);
+    CHECK(setup.options.max_send_message_size == defaults.max_send_message_size);
+    CHECK(setup.options.default_authority.empty());
+    CHECK(setup.options.user_agent_prefix.empty());
+    CHECK(setup.tls.server_name_override.empty());
+    CHECK(setup.tls.client_cert_chain_pem.empty());
+    CHECK(setup.tls.client_key_pem.empty());
+  }
+
+  TEST_CASE("CreateCustomChannel setup: unsupported target is INVALID_ARGUMENT") {
+    egrpc::internal::ShimChannelSetup setup;
+    const grpc::Status s =
+        Setup(grpc::ChannelArguments(), &setup, DefaultSsl(), "unix:///tmp/socket");
+    CHECK(s.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
+  TEST_CASE("CreateCustomChannel setup: in-memory mTLS identity maps into TlsConfig") {
+    grpc::SslCredentialsOptions ssl;
+    ssl.pem_root_certs = "ROOTS";
+    ssl.pem_cert_chain = "CHAIN";
+    ssl.pem_private_key = "KEY";
+    egrpc::internal::ShimChannelSetup setup;
+    const grpc::Status s = Setup(grpc::ChannelArguments(), &setup, grpc::SslCredentials(ssl));
+    REQUIRE(s.ok());
+    CHECK(setup.tls.ca_bundle_pem == "ROOTS");
+    CHECK(setup.tls.client_cert_chain_pem == "CHAIN");
+    CHECK(setup.tls.client_key_pem == "KEY");
+    CHECK(setup.tls.client_cert_path.empty());
+    CHECK(setup.tls.client_key_path.empty());
+  }
+
+  TEST_CASE("CreateCustomChannel setup: half an mTLS identity is INVALID_ARGUMENT") {
+    egrpc::internal::ShimChannelSetup setup;
+    grpc::SslCredentialsOptions only_key;
+    only_key.pem_private_key = "KEY";
+    CHECK(Setup(grpc::ChannelArguments(), &setup, grpc::SslCredentials(only_key)).error_code() ==
+          grpc::StatusCode::INVALID_ARGUMENT);
+    grpc::SslCredentialsOptions only_chain;
+    only_chain.pem_cert_chain = "CHAIN";
+    CHECK(Setup(grpc::ChannelArguments(), &setup, grpc::SslCredentials(only_chain)).error_code() ==
+          grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
+  TEST_CASE("CreateCustomChannel with in-memory mTLS is not a lame channel") {
+    grpc::SslCredentialsOptions ssl;
+    ssl.pem_cert_chain = "CHAIN";
+    ssl.pem_private_key = "KEY";
+    auto channel = grpc::CreateChannel("127.0.0.1:1", grpc::SslCredentials(ssl));
+    REQUIRE(channel != nullptr);
+    // A live channel: a pre-cancelled call fails CANCELLED (not a lame status).
+    grpc::ClientContext ctx;
+    ctx.TryCancel();
+    std::string response;
+    const grpc::Status s =
+        grpc::internal::BlockingUnaryCallRaw(channel.get(), kUnaryMethod, &ctx, "req", &response);
+    CHECK(s.error_code() == grpc::StatusCode::CANCELLED);
+  }
+
+  TEST_CASE("CreateCustomChannel setup: max message sizes honor 0 and keep -1 defaults") {
+    const egrpc::internal::ChannelOptions defaults;
+    {
+      grpc::ChannelArguments args;
+      args.SetMaxReceiveMessageSize(0);
+      args.SetMaxSendMessageSize(0);
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.max_receive_message_size == 0u);
+      CHECK(setup.options.max_send_message_size == 0u);
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetMaxReceiveMessageSize(-1);
+      args.SetMaxSendMessageSize(-1);
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.max_receive_message_size == defaults.max_receive_message_size);
+      CHECK(setup.options.max_send_message_size == std::numeric_limits<size_t>::max());
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetMaxReceiveMessageSize(1234);
+      args.SetMaxSendMessageSize(5678);
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.max_receive_message_size == 1234u);
+      CHECK(setup.options.max_send_message_size == 5678u);
+    }
+  }
+
+  TEST_CASE("CreateCustomChannel setup: primary user-agent is validated") {
+    {
+      grpc::ChannelArguments args;
+      args.SetUserAgentPrefix("my-app/1.0");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.user_agent_prefix == "my-app/1.0");
+    }
+    for (const char* bad : {"evil\r\nx-injected: 1", "tab\there", "del\x7f"}) {
+      grpc::ChannelArguments args;
+      args.SetUserAgentPrefix(bad);
+      egrpc::internal::ShimChannelSetup setup;
+      const grpc::Status s = Setup(args, &setup);
+      CHECK(s.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+      CHECK(s.error_message().find("control characters") != std::string::npos);
+    }
+  }
+
+  TEST_CASE(
+      "CreateCustomChannel with a control-char user-agent is a lame INVALID_ARGUMENT channel") {
+    grpc::ChannelArguments args;
+    args.SetUserAgentPrefix("bad\nagent");
+    auto channel = grpc::CreateCustomChannel("127.0.0.1:1", DefaultSsl(), args);
+    REQUIRE(channel != nullptr);
+    grpc::ClientContext ctx;
+    std::string response;
+    const grpc::Status s =
+        grpc::internal::BlockingUnaryCallRaw(channel.get(), kUnaryMethod, &ctx, "req", &response);
+    CHECK(s.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(ctx.egrpc_status_is_local());
+  }
+
+  TEST_CASE("CreateCustomChannel setup: SSL target name override and default authority") {
+    {
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("foo.test.example");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.tls.server_name_override == "foo.test.example");
+      // Upstream: the override doubles as the default :authority.
+      CHECK(setup.options.default_authority == "foo.test.example");
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      // Upstream: the default authority's host is also the TLS name.
+      CHECK(setup.tls.server_name_override == "api.example");
+      CHECK(setup.options.default_authority == "api.example:8443");
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("foo.test.example");
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.tls.server_name_override == "foo.test.example");
+      CHECK(setup.options.default_authority == "api.example:8443");
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "bad\r\nauthority");
+      egrpc::internal::ShimChannelSetup setup;
+      CHECK(Setup(args, &setup).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("bad\nname");
+      egrpc::internal::ShimChannelSetup setup;
+      CHECK(Setup(args, &setup).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
   }
 }  // TEST_SUITE("shim_args")

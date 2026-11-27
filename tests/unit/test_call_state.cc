@@ -153,14 +153,15 @@ TEST_SUITE("call_state") {
     CHECK(r.code == StatusCode::kUnimplemented);
   }
 
-  TEST_CASE("Bad content-type on 200 without grpc-status maps to kInternal") {
+  TEST_CASE("Bad content-type on 200 without grpc-status maps to kUnknown (HTTP 200 fallback)") {
     CallState call(kMax);
     call.OnResponseHeaders({{":status", "200"}, {"content-type", "text/html"}},
                            /*end_stream=*/false);
     call.OnClose(0);
 
     const CallState::Result& r = call.Wait();
-    CHECK(r.code == StatusCode::kInternal);
+    CHECK(r.code == StatusCode::kUnknown);
+    CHECK(Contains(r.message, "content-type"));
   }
 
   TEST_CASE("Happy path: framed message and grpc-status 0 yields kOk") {
@@ -420,7 +421,7 @@ TEST_SUITE("call_state") {
       call.OnClose(0);
 
       const CallState::Result& r = call.Wait();
-      CHECK(r.code == StatusCode::kInternal);
+      CHECK(r.code == StatusCode::kUnknown);
       CHECK(Contains(r.message, "unexpected content-type"));
     }
   }
@@ -524,7 +525,7 @@ TEST_SUITE("call_state") {
       call.OnClose(0);
 
       const CallState::Result& r = call.Wait();
-      CHECK(r.code == StatusCode::kInternal);
+      CHECK(r.code == StatusCode::kUnknown);
       CHECK(Contains(r.message, "unexpected content-type"));
     }
 
@@ -599,7 +600,7 @@ TEST_SUITE("call_state") {
       call.OnClose(0);
 
       const CallState::Result& r = call.Wait();
-      CHECK(r.code == StatusCode::kInternal);
+      CHECK(r.code == StatusCode::kUnknown);
     }
 
     SUBCASE("200 application/grpc consumes valid frame and returns 0 ignored bytes") {
@@ -948,9 +949,9 @@ TEST_SUITE("call_state") {
       CHECK(r.origin == StatusOrigin::kLocal);
     }
 
-    SUBCASE("unary grpc-status 0 without a response message fails with kInternal") {
-      // Edge case: the server said OK, but the client rejects the protocol
-      // violation locally.
+    SUBCASE("unary grpc-status 0 without a response message fails with kUnimplemented") {
+      // Edge case: the server said OK, but the client rejects the cardinality
+      // violation locally (upstream client_unary_call.h).
       CallState call(kMax);
       call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
                              /*end_stream=*/false);
@@ -958,7 +959,7 @@ TEST_SUITE("call_state") {
       call.OnClose(0);
 
       const CallState::Result& r = call.Wait();
-      CHECK(r.code == StatusCode::kInternal);
+      CHECK(r.code == StatusCode::kUnimplemented);
       CHECK(r.origin == StatusOrigin::kLocal);
     }
   }
@@ -1008,7 +1009,7 @@ TEST_SUITE("call_state") {
     call.OnClose(0);
     CHECK_FALSE(completion->WaitForInitialMetadata());
     CHECK_FALSE(completion->initial_metadata_received());
-    CHECK(completion->Wait().code == StatusCode::kInternal);
+    CHECK(completion->Wait().code == StatusCode::kUnknown);
   }
 
   TEST_CASE("Initial metadata arrival: FailLocal before headers") {
@@ -1017,5 +1018,187 @@ TEST_SUITE("call_state") {
     call.FailLocal(StatusCode::kCancelled, "Cancelled");
     CHECK_FALSE(completion->WaitForInitialMetadata());
     CHECK_FALSE(completion->initial_metadata_received());
+  }
+  TEST_CASE("Peer RST_STREAM(NO_ERROR) without grpc-status maps to kInternal") {
+    SUBCASE("after response headers") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      call.OnPeerReset();
+      call.OnClose(0);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kInternal);
+      CHECK(Contains(r.message, "NO_ERROR"));
+    }
+    SUBCASE("before any response headers") {
+      CallState call(kMax);
+      call.OnPeerReset();
+      call.OnClose(0);
+      CHECK(call.Wait().code == StatusCode::kInternal);
+    }
+    SUBCASE("streaming call after a delivered message") {
+      auto completion = std::make_shared<CallCompletion>();
+      CallState call(kMax, CallMode::kServerStreaming, completion, 16, kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      FeedData(&call, Frame("m1"));
+      call.OnPeerReset();
+      call.OnClose(0);
+      CHECK(completion->Wait().code == StatusCode::kInternal);
+    }
+  }
+
+  TEST_CASE("Clean close(0) without a peer reset still maps to kUnknown") {
+    // Control for the case above: only the RST_STREAM hook changes the mapping.
+    CallState call(kMax);
+    call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                           /*end_stream=*/false);
+    call.OnClose(0);
+    CHECK(call.Wait().code == StatusCode::kUnknown);
+  }
+
+  TEST_CASE("Peer RST_STREAM(NO_ERROR) after grpc-status trailers: trailers win") {
+    SUBCASE("non-OK trailers") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      call.OnTrailers({{"grpc-status", "5"}, {"grpc-message", "nope"}});
+      call.OnPeerReset();
+      call.OnClose(0);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kNotFound);
+      CHECK(r.message == "nope");
+      CHECK(r.origin == StatusOrigin::kServer);
+    }
+    SUBCASE("OK trailers with exactly one message") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      FeedData(&call, Frame("resp"));
+      call.OnTrailers({{"grpc-status", "0"}});
+      call.OnPeerReset();
+      call.OnClose(0);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kOk);
+      CHECK(r.response == "resp");
+    }
+    SUBCASE("trailers-only response") {
+      CallState call(kMax);
+      call.OnResponseHeaders(
+          {{":status", "200"}, {"content-type", "application/grpc"}, {"grpc-status", "3"}},
+          /*end_stream=*/true);
+      call.OnPeerReset();
+      call.OnClose(0);
+      CHECK(call.Wait().code == StatusCode::kInvalidArgument);
+    }
+  }
+
+  TEST_CASE("OnMetadataTooLarge fails with kResourceExhausted and fires on_protocol_error") {
+    SUBCASE("before initial headers (unary)") {
+      int protocol_errors = 0;
+      CallState::Hooks hooks;
+      hooks.on_protocol_error = [&] { ++protocol_errors; };
+      CallState call(kMax, CallMode::kUnary, nullptr, 16, kMax, std::move(hooks));
+      call.OnMetadataTooLarge();
+      CHECK(call.is_closed());
+      CHECK(protocol_errors == 1);
+      // The channel then resets the stream; later wire events must not change
+      // the local terminal status.
+      call.OnClose(0x8);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kResourceExhausted);
+      CHECK(r.origin == StatusOrigin::kLocal);
+      CHECK(Contains(r.message, "metadata"));
+    }
+    SUBCASE("oversize trailers after a message on a streaming call") {
+      int protocol_errors = 0;
+      CallState::Hooks hooks;
+      hooks.on_protocol_error = [&] { ++protocol_errors; };
+      auto completion = std::make_shared<CallCompletion>();
+      CallState call(kMax, CallMode::kServerStreaming, completion, 16, kMax, std::move(hooks));
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      FeedData(&call, Frame("m1"));
+      call.OnMetadataTooLarge();
+      CHECK(protocol_errors == 1);
+      call.OnClose(0);
+
+      const CallState::Result& r = completion->Wait();
+      CHECK(r.code == StatusCode::kResourceExhausted);
+      CHECK(r.origin == StatusOrigin::kLocal);
+    }
+    SUBCASE("after the call already closed is a no-op") {
+      int protocol_errors = 0;
+      CallState::Hooks hooks;
+      hooks.on_protocol_error = [&] { ++protocol_errors; };
+      CallState call(kMax, CallMode::kUnary, nullptr, 16, kMax, std::move(hooks));
+      call.OnResponseHeaders(
+          {{":status", "200"}, {"content-type", "application/grpc"}, {"grpc-status", "7"}},
+          /*end_stream=*/true);
+      call.OnClose(0);
+      REQUIRE(call.is_closed());
+      call.OnMetadataTooLarge();
+      CHECK(protocol_errors == 0);
+      CHECK(call.Wait().code == StatusCode::kPermissionDenied);
+    }
+  }
+
+  TEST_CASE("Unary OK cardinality violations map to kUnimplemented") {
+    SUBCASE("zero messages") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      call.OnTrailers({{"grpc-status", "0"}});
+      call.OnClose(0);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kUnimplemented);
+      CHECK(r.message == "No message returned for unary request");
+      CHECK(r.origin == StatusOrigin::kLocal);
+    }
+    SUBCASE("zero messages, trailers-only OK") {
+      CallState call(kMax);
+      call.OnResponseHeaders(
+          {{":status", "200"}, {"content-type", "application/grpc"}, {"grpc-status", "0"}},
+          /*end_stream=*/true);
+      call.OnClose(0);
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kUnimplemented);
+      CHECK(r.message == "No message returned for unary request");
+    }
+    SUBCASE("two messages") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      FeedData(&call, Frame("one") + Frame("two"));
+      call.OnTrailers({{"grpc-status", "0"}});
+      call.OnClose(0);
+
+      const CallState::Result& r = call.Wait();
+      CHECK(r.code == StatusCode::kUnimplemented);
+      CHECK(Contains(r.message, "more than one"));
+      CHECK(r.origin == StatusOrigin::kLocal);
+    }
+    SUBCASE("non-OK status with zero messages keeps the server status") {
+      CallState call(kMax);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      call.OnTrailers({{"grpc-status", "9"}});
+      call.OnClose(0);
+      CHECK(call.Wait().code == StatusCode::kFailedPrecondition);
+    }
+  }
+
+  TEST_CASE("Out-of-range grpc-status passes through unchanged") {
+    CallState call(kMax);
+    call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                           /*end_stream=*/false);
+    call.OnTrailers({{"grpc-status", "17"}});
+    call.OnClose(0);
+    CHECK(static_cast<int>(call.Wait().code) == 17);
   }
 }  // TEST_SUITE("call_state")

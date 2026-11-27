@@ -1,7 +1,8 @@
 // egrpc grpcpp shim — grpc::ChannelArguments (design §4.5): accept-and-
 // ignore unknown args; CreateCustomChannel honors the keepalive args
-// (§5.2), the reconnect backoff args (§5.3), the max message sizes, and the
-// primary user-agent prefix. The
+// (§5.2), the reconnect backoff args (§5.3), the max message sizes, the
+// primary user-agent prefix, the default authority, and the SSL target name
+// override. The
 // GRPC_ARG_* names are upstream's channel-arg keys (normally from
 // grpc/impl/channel_arg_names.h), defined here so user code compiles
 // unchanged.
@@ -37,6 +38,12 @@
 #ifndef GRPC_ARG_PRIMARY_USER_AGENT
 #define GRPC_ARG_PRIMARY_USER_AGENT "grpc.primary_user_agent"
 #endif
+#ifndef GRPC_ARG_DEFAULT_AUTHORITY
+#define GRPC_ARG_DEFAULT_AUTHORITY "grpc.default_authority"
+#endif
+#ifndef GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
+#define GRPC_SSL_TARGET_NAME_OVERRIDE_ARG "grpc.ssl_target_name_override"
+#endif
 
 namespace grpc {
 
@@ -50,6 +57,11 @@ class ChannelArguments {
   void SetMaxSendMessageSize(int size) { SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, size); }
   void SetUserAgentPrefix(const std::string& user_agent_prefix) {
     SetString(GRPC_ARG_PRIMARY_USER_AGENT, user_agent_prefix);
+  }
+  // TESTING ONLY upstream: verify the server certificate against `name`
+  // instead of the target host (also the default :authority).
+  void SetSslTargetNameOverride(const std::string& name) {
+    SetString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG, name);
   }
 
   // --- egrpc shim internal --------------------------------------------------

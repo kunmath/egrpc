@@ -30,13 +30,15 @@ TimePoint Base() { return std::chrono::steady_clock::now(); }
 TimePoint At(TimePoint base, int ms) { return base + std::chrono::milliseconds(ms); }
 TimePoint AtSec(TimePoint base, int s) { return base + std::chrono::seconds(s); }
 
-// The keepalive-schedule tests pin an explicit 60s/20s configuration (the
-// "cellular" profile) so they test the schedule mechanics independently of
-// the shipped server-safe default (300 s, asserted separately below).
+// The keepalive-schedule tests pin an explicit 60s/20s configuration with
+// idle pings permitted (the "cellular" profile) so they test the schedule
+// mechanics independently of the shipped server-safe default (300 s, no
+// idle pings; asserted separately below).
 Http2SessionOptions KeepaliveOpts() {
   Http2SessionOptions o;
   o.keepalive_time = std::chrono::milliseconds(60000);
   o.keepalive_timeout = std::chrono::milliseconds(20000);
+  o.keepalive_permit_without_calls = true;
   return o;
 }
 
@@ -328,14 +330,16 @@ TEST_CASE("Http2Session: keepalive death when PING goes unacked") {
   CHECK(client.CheckKeepalive(At(base, 60000 + 20000)) == KeepaliveAction::kDead);
 }
 
-TEST_CASE("Http2Session: default keepalive_time is server-safe (300 s)") {
+TEST_CASE("Http2Session: default keepalive is server-safe (300 s, no idle pings)") {
   // §5.2: the default must not trip an unmodified upstream server's
-  // too_many_pings enforcement (5-minute minimum ping interval). 60 s is the
-  // opt-in cellular profile, never the default.
+  // too_many_pings enforcement (5-minute minimum ping interval with calls,
+  // 2 h without). 60 s is the opt-in cellular profile, never the default, and
+  // idle pings are off like upstream clients.
   const Http2SessionOptions defaults;
   CHECK(defaults.keepalive_time == std::chrono::milliseconds(300000));
   CHECK(defaults.keepalive_timeout == std::chrono::milliseconds(20000));
-  CHECK(defaults.keepalive_permit_without_calls);
+  CHECK_FALSE(defaults.keepalive_permit_without_calls);
+  CHECK(defaults.max_header_list_size == 16384u);
 }
 
 TEST_CASE("Http2Session: any read counts as liveness while PING outstanding") {
@@ -1850,4 +1854,453 @@ TEST_CASE("WantRead and WantWrite both become false after peer connection-error 
   CHECK(flushed_bytes > 0u);
   CHECK_FALSE(client.WantRead());
   CHECK_FALSE(client.WantWrite());
+}
+
+namespace {
+
+// Owns name/value storage for an nghttp2_nv array built from a HeaderList.
+struct NvList {
+  Http2Session::HeaderList headers;
+  std::vector<nghttp2_nv> nva;
+
+  explicit NvList(Http2Session::HeaderList h) : headers(std::move(h)) {
+    nva.reserve(headers.size());
+    for (auto& kv : headers) {
+      nva.push_back({reinterpret_cast<uint8_t*>(&kv.first[0]),
+                     reinterpret_cast<uint8_t*>(kv.second.empty() ? nullptr : &kv.second[0]),
+                     kv.first.size(), kv.second.size(), NGHTTP2_NV_FLAG_NONE});
+    }
+  }
+  NvList(const NvList&) = delete;
+  NvList& operator=(const NvList&) = delete;
+};
+
+// Records every StreamHooks event for one stream, in order.
+struct StreamEvents {
+  int headers_calls = 0;
+  int trailers_calls = 0;
+  int too_large_calls = 0;
+  int peer_reset_calls = 0;
+  uint32_t peer_reset_code = 999;
+  bool closed = false;
+  uint32_t close_err = 999;
+  std::string data;
+  Http2Session::HeaderList headers;
+  Http2Session::HeaderList trailers;
+  std::vector<std::string> order;
+
+  Http2Session::StreamHooks Hooks() {
+    Http2Session::StreamHooks h;
+    h.on_response_headers = [this](Http2Session::HeaderList hl, bool /*end_stream*/) {
+      ++headers_calls;
+      headers = std::move(hl);
+      order.push_back("headers");
+    };
+    h.on_trailers = [this](Http2Session::HeaderList tl) {
+      ++trailers_calls;
+      trailers = std::move(tl);
+      order.push_back("trailers");
+    };
+    h.on_data = [this](const uint8_t* d, size_t len) {
+      data.append(reinterpret_cast<const char*>(d), len);
+    };
+    h.on_metadata_too_large = [this] {
+      ++too_large_calls;
+      order.push_back("too_large");
+    };
+    h.on_peer_reset = [this](uint32_t code) {
+      ++peer_reset_calls;
+      peer_reset_code = code;
+      order.push_back("peer_reset");
+    };
+    h.on_close = [this](uint32_t err) {
+      closed = true;
+      close_err = err;
+      order.push_back("close");
+    };
+    return h;
+  }
+};
+
+bool HasKey(const Http2Session::HeaderList& list, const std::string& k) {
+  for (const auto& h : list) {
+    if (h.first == k) return true;
+  }
+  return false;
+}
+
+Http2Session::HeaderList OkResponseHeaders() {
+  return {{":status", "200"}, {"content-type", "application/grpc"}};
+}
+
+// Response HEADERS (no END_STREAM) on `sid`.
+void ServerSendHeaders(nghttp2_session* server, int32_t sid, Http2Session::HeaderList headers,
+                       bool end_stream = false) {
+  NvList nv(std::move(headers));
+  REQUIRE(nghttp2_submit_headers(server, end_stream ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE,
+                                 sid, nullptr, nv.nva.data(), nv.nva.size(), nullptr) == 0);
+}
+
+// One DATA frame without END_STREAM.
+void ServerSendData(nghttp2_session* server, int32_t sid, ServerDataBuffer* body) {
+  body->eof_ready = true;
+  nghttp2_data_provider provider{};
+  provider.source.ptr = body;
+  provider.read_callback = [](nghttp2_session* s, int32_t stream_id, uint8_t* buf, size_t length,
+                              uint32_t* data_flags, nghttp2_data_source* source,
+                              void* user_data) -> ssize_t {
+    const ssize_t n =
+        ServerDataReadCallback(s, stream_id, buf, length, data_flags, source, user_data);
+    if ((*data_flags & NGHTTP2_DATA_FLAG_EOF) != 0) *data_flags |= NGHTTP2_DATA_FLAG_NO_END_STREAM;
+    return n;
+  };
+  REQUIRE(nghttp2_submit_data(server, NGHTTP2_FLAG_NONE, sid, &provider) == 0);
+}
+
+// `count` entries named x-big-<i>, each with a `value_len`-byte value.
+Http2Session::HeaderList BigMetadata(int count, size_t value_len) {
+  Http2Session::HeaderList out;
+  for (int i = 0; i < count; ++i) {
+    out.emplace_back("x-big-" + std::to_string(i), std::string(value_len, 'v'));
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("Http2Session: OnCallsStarting restarts the keepalive clock on 0->1 streams") {
+  const auto base = Base();
+  Http2SessionOptions options = KeepaliveOpts();
+  options.keepalive_permit_without_calls = false;
+
+  SUBCASE("permit=false: first call after a long idle gap gets a full keepalive_time") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);  // last read == base
+
+    const auto t = AtSec(base, 600);  // idle 10 min, far beyond keepalive_time
+    client.OnCallsStarting(t);
+    const int32_t sid = client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Unary"), "",
+                                                  StreamEvents().Hooks());
+    REQUIRE(sid > 0);
+    CHECK(client.active_streams() == 1);
+
+    auto nkd = client.NextKeepaliveDeadline(t);
+    REQUIRE(nkd.has_value());
+    CHECK(*nkd == AtSec(base, 660));
+    CHECK(client.CheckKeepalive(AtSec(base, 601)) == KeepaliveAction::kNone);
+    CHECK(client.CheckKeepalive(AtSec(base, 659)) == KeepaliveAction::kNone);
+    CHECK_FALSE(client.ping_outstanding());
+    CHECK(client.CheckKeepalive(AtSec(base, 660)) == KeepaliveAction::kPingSent);
+  }
+
+  SUBCASE("control: without OnCallsStarting the stale read clock pings at once") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    const int32_t sid = client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Unary"), "",
+                                                  StreamEvents().Hooks());
+    REQUIRE(sid > 0);
+    CHECK(client.CheckKeepalive(AtSec(base, 601)) == KeepaliveAction::kPingSent);
+  }
+
+  SUBCASE("no-op while streams are already active (only the 0->1 transition)") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    client.OnCallsStarting(base);
+    REQUIRE(client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/S1"), "",
+                                             StreamEvents().Hooks()) > 0);
+    client.OnCallsStarting(AtSec(base, 30));  // active_streams() == 1: ignored
+    auto nkd = client.NextKeepaliveDeadline(AtSec(base, 30));
+    REQUIRE(nkd.has_value());
+    CHECK(*nkd == AtSec(base, 60));
+  }
+
+  SUBCASE("never moves the read clock backwards") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, AtSec(base, 100));  // last read == base + 100 s
+
+    client.OnCallsStarting(AtSec(base, 50));
+    REQUIRE(client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Unary"), "",
+                                      StreamEvents().Hooks()) > 0);
+    auto nkd = client.NextKeepaliveDeadline(AtSec(base, 100));
+    REQUIRE(nkd.has_value());
+    CHECK(*nkd == AtSec(base, 160));
+  }
+
+  SUBCASE("permit=true: no-op (idle pings already keep the clock current)") {
+    Http2Session client(KeepaliveOpts(), {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    client.OnCallsStarting(AtSec(base, 600));
+    REQUIRE(client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Unary"), "",
+                                      StreamEvents().Hooks()) > 0);
+    auto nkd = client.NextKeepaliveDeadline(AtSec(base, 600));
+    REQUIRE(nkd.has_value());
+    CHECK(*nkd == AtSec(base, 60));
+  }
+}
+
+TEST_CASE("Http2Session: any received bytes clear ping_outstanding immediately") {
+  const auto base = Base();
+  int ping_acks = 0;
+  Http2Session::Hooks session_hooks;
+  session_hooks.on_ping_ack = [&] { ++ping_acks; };
+  Http2Session client(KeepaliveOpts(), std::move(session_hooks), base);
+  REQUIRE(client.ok());
+  ServerSession server;
+  Handshake(client, server.s, base);
+
+  StreamEvents events;
+  const int32_t sid =
+      client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Stream"), "", events.Hooks());
+  REQUIRE(sid > 0);
+  PumpClientToServer(client, server.s);
+
+  REQUIRE(client.CheckKeepalive(AtSec(base, 60)) == KeepaliveAction::kPingSent);
+  REQUIRE(client.ping_outstanding());
+  // The PING is never flushed to the server, so no ack can come back.
+  ServerSendHeaders(server.s, sid, OkResponseHeaders());
+  PumpServerToClient(server.s, client, AtSec(base, 61));
+
+  // Cleared by the read itself, before any CheckKeepalive pass: the next
+  // deadline is the regular read-driven one, not the PING-timeout one.
+  CHECK_FALSE(client.ping_outstanding());
+  CHECK(ping_acks == 0);
+  CHECK(client.pings_acked() == 0);
+  auto nkd = client.NextKeepaliveDeadline(AtSec(base, 61));
+  REQUIRE(nkd.has_value());
+  CHECK(*nkd == AtSec(base, 121));
+  CHECK(client.CheckKeepalive(AtSec(base, 81)) == KeepaliveAction::kNone);
+  CHECK(client.CheckKeepalive(AtSec(base, 120)) == KeepaliveAction::kNone);
+  CHECK(client.CheckKeepalive(AtSec(base, 121)) == KeepaliveAction::kPingSent);
+  CHECK(events.headers_calls == 1);
+}
+
+TEST_CASE("Http2Session: SETTINGS_MAX_HEADER_LIST_SIZE is advertised") {
+  const auto base = Base();
+  SUBCASE("default 16 KiB") {
+    Http2Session client({}, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+    CHECK(nghttp2_session_get_remote_settings(server.s, NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE) ==
+          16384u);
+  }
+  SUBCASE("custom value") {
+    Http2SessionOptions options;
+    options.max_header_list_size = 1000;
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+    CHECK(nghttp2_session_get_remote_settings(server.s, NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE) ==
+          1000u);
+  }
+}
+
+TEST_CASE("Http2Session: oversized initial HEADERS fire on_metadata_too_large only") {
+  const auto base = Base();
+  Http2Session client({}, {}, base);
+  REQUIRE(client.ok());
+  ServerSession server;
+  Handshake(client, server.s, base);
+
+  StreamEvents big;
+  const int32_t sid =
+      client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Big"), "", big.Hooks());
+  REQUIRE(sid > 0);
+  PumpClientToServer(client, server.s);
+
+  // 10 x 2000-byte values ≈ 20 KiB > 16 KiB. The trailing small header is
+  // HPACK-indexed by the server's encoder; a sibling response below refers
+  // to it by index, proving the client kept decoding (HPACK state in sync).
+  Http2Session::HeaderList headers = OkResponseHeaders();
+  for (auto& kv : BigMetadata(10, 2000)) headers.push_back(std::move(kv));
+  headers.emplace_back("x-sync-probe", "indexed");
+  ServerSendHeaders(server.s, sid, std::move(headers));
+  PumpServerToClient(server.s, client, At(base, 1));
+
+  CHECK(big.too_large_calls == 1);
+  CHECK(big.headers_calls == 0);
+  CHECK(big.trailers_calls == 0);
+  CHECK(big.headers.empty());
+  CHECK(client.ok());
+
+  // The owner resets the stream on the hook; on_close follows.
+  REQUIRE(client.ResetStream(sid));
+  PumpBothWays(client, server.s, At(base, 2));
+  CHECK(big.closed);
+  CHECK(big.too_large_calls == 1);
+  CHECK(big.headers_calls == 0);
+
+  // Sibling stream on the same session still decodes headers correctly.
+  StreamEvents sib;
+  const int32_t sid2 =
+      client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Small"), "", sib.Hooks());
+  REQUIRE(sid2 > 0);
+  PumpClientToServer(client, server.s);
+  Http2Session::HeaderList small = OkResponseHeaders();
+  small.emplace_back("x-sync-probe", "indexed");
+  ServerSendHeaders(server.s, sid2, std::move(small));
+  ServerSendHeaders(server.s, sid2, {{"grpc-status", "0"}}, /*end_stream=*/true);
+  PumpBothWays(client, server.s, At(base, 3));
+
+  CHECK(client.ok());
+  CHECK(sib.too_large_calls == 0);
+  CHECK(sib.headers_calls == 1);
+  CHECK(HasKey(sib.headers, "x-sync-probe"));
+  CHECK(sib.trailers_calls == 1);
+  CHECK(sib.closed);
+  CHECK(sib.close_err == Http2Session::kHttp2NoError);
+}
+
+TEST_CASE("Http2Session: oversized trailers fire on_metadata_too_large, not on_trailers") {
+  const auto base = Base();
+  Http2Session client({}, {}, base);
+  REQUIRE(client.ok());
+  ServerSession server;
+  Handshake(client, server.s, base);
+
+  StreamEvents ev;
+  const int32_t sid =
+      client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Stream"), "", ev.Hooks());
+  REQUIRE(sid > 0);
+  PumpClientToServer(client, server.s);
+
+  ServerSendHeaders(server.s, sid, OkResponseHeaders());
+  ServerDataBuffer body;
+  body.data.assign("\x00\x00\x00\x00\x02hi", 7);
+  ServerSendData(server.s, sid, &body);
+  PumpServerToClient(server.s, client, At(base, 1));
+  REQUIRE(ev.headers_calls == 1);
+  CHECK(ev.data == body.data);
+
+  Http2Session::HeaderList trailers = {{"grpc-status", "0"}};
+  for (auto& kv : BigMetadata(30, 1000)) trailers.push_back(std::move(kv));
+  ServerSendHeaders(server.s, sid, std::move(trailers), /*end_stream=*/true);
+  PumpBothWays(client, server.s, At(base, 2));
+
+  CHECK(ev.too_large_calls == 1);
+  CHECK(ev.trailers_calls == 0);
+  CHECK(ev.trailers.empty());
+  CHECK(ev.headers_calls == 1);
+  CHECK(client.ok());
+  // The overflow hook precedes the stream's close.
+  REQUIRE_FALSE(ev.order.empty());
+  CHECK(ev.order.front() == "headers");
+  if (ev.closed) CHECK(ev.order.back() == "close");
+}
+
+TEST_CASE("Http2Session: max_header_list_size boundary uses name + value + 32 per entry") {
+  const auto base = Base();
+  // :status/200 → 7+3+32 = 42; content-type/application/grpc → 12+16+32 = 60;
+  // x-pad/<v> → 5+v+32. Limit 1000 → v = 861 fits exactly, 862 overflows.
+  struct Case {
+    size_t pad;
+    bool overflow;
+  };
+  const Case cases[] = {{861, false}, {862, true}};
+  for (const Case& c : cases) {
+    CAPTURE(c.pad);
+    Http2SessionOptions options;
+    options.max_header_list_size = 1000;
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    StreamEvents ev;
+    const int32_t sid =
+        client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Edge"), "", ev.Hooks());
+    REQUIRE(sid > 0);
+    PumpClientToServer(client, server.s);
+    Http2Session::HeaderList headers = OkResponseHeaders();
+    headers.emplace_back("x-pad", std::string(c.pad, 'p'));
+    ServerSendHeaders(server.s, sid, std::move(headers));
+    PumpServerToClient(server.s, client, At(base, 1));
+
+    CHECK(ev.too_large_calls == (c.overflow ? 1 : 0));
+    CHECK(ev.headers_calls == (c.overflow ? 0 : 1));
+  }
+}
+
+TEST_CASE("Http2Session: peer RST_STREAM fires on_peer_reset before on_close") {
+  const auto base = Base();
+  struct Case {
+    uint32_t code;
+  };
+  const Case cases[] = {{NGHTTP2_NO_ERROR}, {NGHTTP2_CANCEL}, {NGHTTP2_REFUSED_STREAM}};
+  for (const Case& c : cases) {
+    CAPTURE(c.code);
+    Http2Session client({}, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    StreamEvents ev;
+    const int32_t sid =
+        client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Reset"), "", ev.Hooks());
+    REQUIRE(sid > 0);
+    PumpClientToServer(client, server.s);
+
+    ServerSendHeaders(server.s, sid, OkResponseHeaders());
+    PumpServerToClient(server.s, client, At(base, 1));
+    REQUIRE(ev.headers_calls == 1);
+    REQUIRE(nghttp2_submit_rst_stream(server.s, NGHTTP2_FLAG_NONE, sid, c.code) == 0);
+    PumpBothWays(client, server.s, At(base, 2));
+
+    CHECK(ev.headers_calls == 1);
+    CHECK(ev.trailers_calls == 0);
+    CHECK(ev.peer_reset_calls == 1);
+    CHECK(ev.peer_reset_code == c.code);
+    CHECK(ev.closed);
+    CHECK(ev.close_err == c.code);
+    REQUIRE(ev.order.size() == 3);
+    CHECK(ev.order[1] == "peer_reset");
+    CHECK(ev.order[2] == "close");
+    CHECK(client.active_streams() == 0);
+    CHECK(client.ok());
+  }
+}
+
+TEST_CASE("Http2Session: local ResetStream and clean END_STREAM do not fire on_peer_reset") {
+  const auto base = Base();
+  Http2Session client({}, {}, base);
+  REQUIRE(client.ok());
+  ServerSession server;
+  Handshake(client, server.s, base);
+
+  StreamEvents local;
+  const int32_t sid1 =
+      client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Local"), "", local.Hooks());
+  REQUIRE(sid1 > 0);
+  PumpClientToServer(client, server.s);
+  REQUIRE(client.ResetStream(sid1));
+  PumpBothWays(client, server.s, At(base, 1));
+  CHECK(local.closed);
+  CHECK(local.peer_reset_calls == 0);
+
+  StreamEvents clean;
+  const int32_t sid2 =
+      client.SubmitUnaryRequest(GrpcRequestHeaders("/test.Svc/Clean"), "", clean.Hooks());
+  REQUIRE(sid2 > 0);
+  PumpClientToServer(client, server.s);
+  Http2Session::HeaderList trailers_only = OkResponseHeaders();
+  trailers_only.emplace_back("grpc-status", "0");
+  ServerSendHeaders(server.s, sid2, std::move(trailers_only), /*end_stream=*/true);
+  PumpBothWays(client, server.s, At(base, 2));
+  CHECK(clean.closed);
+  CHECK(clean.close_err == Http2Session::kHttp2NoError);
+  CHECK(clean.peer_reset_calls == 0);
 }

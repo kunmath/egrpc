@@ -66,7 +66,9 @@ bool ParseGrpcStatus(const std::string& value, StatusCode* code) {
     if (c < '0' || c > '9') return false;
     n = n * 10 + (c - '0');
   }
-  *code = (n <= 16) ? static_cast<StatusCode>(n) : StatusCode::kUnknown;
+  // Out-of-range codes pass through like upstream; only values that do not
+  // fit an int collapse to UNKNOWN.
+  *code = (n <= INT32_MAX) ? static_cast<StatusCode>(n) : StatusCode::kUnknown;
   return true;
 }
 
@@ -236,7 +238,9 @@ std::string Base64Encode(const std::string& in) {
 }
 
 bool Base64Decode(const std::string& in, std::string* out) {
-  // Accept padded and unpadded input: strip up to two trailing '='.
+  // Accept padded and unpadded input: strip up to two trailing '='. Padded
+  // input must be a whole number of 4-char quanta and the padding must
+  // exactly complete the final quantum ("AA==", "AAA="; not "AA=", "AAAA=").
   size_t len = in.size();
   int pad = 0;
   while (len > 0 && pad < 2 && in[len - 1] == '=') {
@@ -244,6 +248,9 @@ bool Base64Decode(const std::string& in, std::string* out) {
     ++pad;
   }
   if (len % 4 == 1) return false;  // impossible base64 length
+  if (pad > 0 && (in.size() % 4 != 0 || static_cast<int>((4 - len % 4) % 4) != pad)) {
+    return false;
+  }
 
   out->clear();
   out->reserve(len / 4 * 3 + 2);

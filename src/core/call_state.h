@@ -56,6 +56,12 @@ Http2Session::HeaderList BuildRequestHeaders(const std::string& authority,
                                              const Http2Session::HeaderList& metadata = {},
                                              const std::string& user_agent_prefix = {});
 
+// Upstream's client-side metadata legality check, applied before a call is
+// queued: keys (after lowercasing) must be non-empty [0-9a-z_.-]+ and not an
+// HTTP/2 connection-specific header; non-`-bin` values must be printable
+// ASCII (0x20-0x7E). Returns false with `*error` set on the first violation.
+bool ValidateOutgoingMetadata(const Http2Session::HeaderList& metadata, std::string* error);
+
 enum class CallMode { kUnary, kServerStreaming };
 
 // Where a call's terminal status came from (design §4.6: resilient_stream
@@ -205,6 +211,12 @@ class CallState {
   // returns).
   size_t OnData(const uint8_t* data, size_t len);
   void OnTrailers(Http2Session::HeaderList trailers);
+  // The peer sent RST_STREAM (fires before OnClose). Lets a reset carrying
+  // NO_ERROR map to INTERNAL instead of being read as a clean close.
+  void OnPeerReset() { peer_reset_ = true; }
+  // A response HEADERS block exceeded the metadata limit: fails the call with
+  // RESOURCE_EXHAUSTED and invokes hooks_.on_protocol_error.
+  void OnMetadataTooLarge();
   // Stream closed on the wire (fires once per stream). For streaming calls
   // with complete messages still waiting in the scanner behind a full delivery
   // queue, transitions to kDraining instead of closing immediately.
@@ -275,6 +287,7 @@ class CallState {
 
   bool wire_closed_ = false;
   uint32_t wire_close_error_code_ = 0;
+  bool peer_reset_ = false;
 };
 
 }  // namespace internal

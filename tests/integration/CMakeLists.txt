@@ -44,3 +44,11 @@ set_source_files_properties(
   PROPERTIES COMPILE_OPTIONS "-w")
 target_include_directories(egrpc_resilience_probe PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(egrpc_resilience_probe PRIVATE egrpc_static route_guide_proto egrpc_warnings)
+
+# TLS-through-the-shim probe: in-memory mTLS (SslCredentialsOptions), SSL
+# target name override and default authority via the unmodified generated
+# route_guide stubs, driven by tests/test_tls.py.
+add_executable(egrpc_shim_tls_probe
+  shim_tls_probe_main.cc
+  ${PROJECT_SOURCE_DIR}/examples/route_guide/gen/route_guide.grpc.pb.cc)
+target_link_libraries(egrpc_shim_tls_probe PRIVATE egrpc_static route_guide_proto egrpc_warnings)

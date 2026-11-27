@@ -212,7 +212,7 @@ then `.venv/bin/python`, then `python3`.
   client that only needs unary and server-streaming calls. They do not compare
   equal functionality.
 - **The gRPC versions differ.** Ubuntu 24.04 packages gRPC 1.51.1 and protobuf
-  3.21.12, but egrpc pins `grpc_cpp_plugin` v1.82.0 / protoc 35.0 for its
+  3.21.12, but egrpc pins `grpc_cpp_plugin` v1.85.4 / protoc 35.1 for its
   checked-in stubs. Newer upstream releases have dropped some dependencies and
   added others (for example, more Abseil and newer upb), so the absolute
   upstream numbers will move. A source build of upstream with custom flags
