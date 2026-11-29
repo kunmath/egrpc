@@ -242,6 +242,12 @@ void CallState::OnSubmitted(int32_t stream_id) {
 
 void CallState::OnResponseHeaders(Http2Session::HeaderList headers, bool end_stream) {
   if (state_ == State::kClosed) return;
+  for (const auto& h : headers) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
   state_ = State::kOpen;
   saw_initial_headers_ = true;
 
@@ -333,6 +339,12 @@ void CallState::FinalizeDiscarding() {
 
 void CallState::OnTrailers(Http2Session::HeaderList trailers) {
   if (state_ == State::kClosed) return;
+  for (const auto& h : trailers) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
   for (auto& h : trailers) {
     if (!h.first.empty() && h.first[0] == ':') continue;
     if (h.first == "grpc-status") {
@@ -345,6 +357,14 @@ void CallState::OnTrailers(Http2Session::HeaderList trailers) {
     }
     trailing_metadata_.emplace_back(std::move(h));
   }
+}
+
+void CallState::OnMalformedBinaryMetadata(const std::string& key) {
+  if (state_ == State::kClosed) return;
+  if (!TryPreemptTerminal()) {
+    FailLocal(StatusCode::kInternal, "illegal base64 encoding in metadata \"" + key + "\"");
+  }
+  if (hooks_.on_protocol_error) hooks_.on_protocol_error();
 }
 
 void CallState::OnMetadataTooLarge() {

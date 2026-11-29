@@ -217,6 +217,9 @@ class CallState {
   // A response HEADERS block exceeded the metadata limit: fails the call with
   // RESOURCE_EXHAUSTED and invokes hooks_.on_protocol_error.
   void OnMetadataTooLarge();
+  // A received `-bin` metadata value is not valid base64: fails the call with
+  // INTERNAL and invokes hooks_.on_protocol_error, as upstream does.
+  void OnMalformedBinaryMetadata(const std::string& key);
   // Stream closed on the wire (fires once per stream). For streaming calls
   // with complete messages still waiting in the scanner behind a full delivery
   // queue, transitions to kDraining instead of closing immediately.

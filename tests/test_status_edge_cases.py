@@ -5,6 +5,8 @@
     → RESOURCE_EXHAUSTED for that call only (the connection survives);
   - RST_STREAM(NO_ERROR) after response headers, no trailers → INTERNAL;
   - unary OK with zero / two response messages → UNIMPLEMENTED;
+  - received `-bin` metadata that is not canonical base64 → INTERNAL for
+    that call only;
   - full duplex: a server that stops reading and answers a large upload
     early with a trailers-only status is seen promptly, not at the deadline.
 
@@ -127,6 +129,32 @@ def test_unary_ok_cardinality_violations_are_unimplemented(certs, probe_bin):
     assert kv["CALL2_STATUS"] == str(_UNIMPLEMENTED), msg
     assert kv["CALL2_ORIGIN"] == "local", msg
     assert kv["CALL3_STATUS"] == str(_OK), msg
+
+
+def test_malformed_bin_metadata_fails_call_internal(certs, probe_bin):
+    """`-bin` metadata that is not canonical base64 -- a bad element in a
+    comma-joined initial-metadata value, or trailing metadata with nonzero
+    unused bits ("AB") -- fails that call INTERNAL locally even though the
+    server sent grpc-status 0. Canonical values (padded or not, comma-joined)
+    are fine, and the connection stays usable throughout."""
+    with H2TestServer(certs.cert, certs.key, mode="edge_cases") as srv:
+        kv, msg = _run_paths(
+            probe_bin, certs, srv.port,
+            ["/test.Edge/BadBinInitial", "/test.Edge/BadBinTrailers",
+             "/test.Edge/GoodBin", _GET_FEATURE],
+            "--deadline-ms", "5000",
+        )
+    assert kv["CALL1_STATUS"] == str(_INTERNAL), msg
+    assert kv["CALL1_ORIGIN"] == "local", msg
+    assert 'illegal base64 encoding in metadata "x-init-bin"' in kv["CALL1_MESSAGE"], msg
+    assert kv["CALL2_STATUS"] == str(_INTERNAL), msg
+    assert kv["CALL2_ORIGIN"] == "local", msg
+    assert 'illegal base64 encoding in metadata "x-trace-bin"' in kv["CALL2_MESSAGE"], msg
+    assert kv["CALL3_STATUS"] == str(_OK), msg
+    assert kv["CALL3_NAME"] == "ok-conn-1", msg
+    assert kv["CALL4_STATUS"] == str(_OK), msg
+    assert kv["CALL4_NAME"] == "ok-conn-1", msg
+    assert kv["CONNECT_ATTEMPTS"] == "1", msg
 
 
 def test_full_duplex_early_status_during_blocked_upload(certs, probe_bin):

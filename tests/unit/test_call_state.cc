@@ -1201,4 +1201,99 @@ TEST_SUITE("call_state") {
     call.OnClose(0);
     CHECK(static_cast<int>(call.Wait().code) == 17);
   }
+
+  TEST_CASE("Malformed -bin metadata fails the call with kInternal and fires on_protocol_error") {
+    const HeaderList ok_headers = {{":status", "200"}, {"content-type", "application/grpc"}};
+    // Bad alphabet, bad padding, nonzero trailing bits, and a bad element in
+    // a comma-joined value.
+    const char* const bad_values[] = {"!!", "AAE==", "AB", "AAE, AB", "AAE,!!"};
+
+    SUBCASE("in initial metadata") {
+      for (const char* value : bad_values) {
+        CAPTURE(value);
+        int protocol_errors = 0;
+        CallState::Hooks hooks;
+        hooks.on_protocol_error = [&] { ++protocol_errors; };
+        auto completion = std::make_shared<CallCompletion>();
+        CallState call(kMax, CallMode::kUnary, completion, 16, kMax, std::move(hooks));
+        HeaderList headers = ok_headers;
+        headers.emplace_back("x-bad-bin", value);
+        call.OnResponseHeaders(headers, /*end_stream=*/false);
+        CHECK(call.is_closed());
+        CHECK(protocol_errors == 1);
+        CHECK_FALSE(completion->initial_metadata_received());
+        // The stream reset that follows must not change the status.
+        call.OnClose(0x8);
+
+        const CallState::Result& r = call.Wait();
+        CHECK(r.code == StatusCode::kInternal);
+        CHECK(r.origin == StatusOrigin::kLocal);
+        CHECK(Contains(r.message, "illegal base64 encoding in metadata"));
+        CHECK(Contains(r.message, "x-bad-bin"));
+      }
+    }
+    SUBCASE("in a trailers-only response (even with grpc-status 0)") {
+      for (const char* value : bad_values) {
+        CAPTURE(value);
+        int protocol_errors = 0;
+        CallState::Hooks hooks;
+        hooks.on_protocol_error = [&] { ++protocol_errors; };
+        CallState call(kMax, CallMode::kUnary, nullptr, 16, kMax, std::move(hooks));
+        HeaderList headers = ok_headers;
+        headers.emplace_back("grpc-status", "0");
+        headers.emplace_back("trailer-bin", value);
+        call.OnResponseHeaders(headers, /*end_stream=*/true);
+        call.OnClose(0);
+        CHECK(protocol_errors == 1);
+        const CallState::Result& r = call.Wait();
+        CHECK(r.code == StatusCode::kInternal);
+        CHECK(Contains(r.message, "illegal base64 encoding in metadata \"trailer-bin\""));
+      }
+    }
+    SUBCASE("in trailers after a message") {
+      for (const char* value : bad_values) {
+        CAPTURE(value);
+        int protocol_errors = 0;
+        CallState::Hooks hooks;
+        hooks.on_protocol_error = [&] { ++protocol_errors; };
+        auto completion = std::make_shared<CallCompletion>();
+        CallState call(kMax, CallMode::kServerStreaming, completion, 16, kMax, std::move(hooks));
+        call.OnResponseHeaders(ok_headers, /*end_stream=*/false);
+        FeedData(&call, Frame("m1"));
+        call.OnTrailers({{"grpc-status", "0"}, {"x-trace-bin", value}});
+        CHECK(protocol_errors == 1);
+        call.OnClose(0);
+
+        const CallState::Result& r = completion->Wait();
+        CHECK(r.code == StatusCode::kInternal);
+        CHECK(r.origin == StatusOrigin::kLocal);
+        CHECK(Contains(r.message, "x-trace-bin"));
+      }
+    }
+  }
+
+  TEST_CASE("Canonical -bin metadata and non-bin values are not validated as base64") {
+    int protocol_errors = 0;
+    CallState::Hooks hooks;
+    hooks.on_protocol_error = [&] { ++protocol_errors; };
+    auto completion = std::make_shared<CallCompletion>();
+    CallState call(kMax, CallMode::kUnary, completion, 16, kMax, std::move(hooks));
+    call.OnResponseHeaders({{":status", "200"},
+                            {"content-type", "application/grpc"},
+                            {"x-init-bin", "AAE"},
+                            {"x-text", "!!"}},
+                           /*end_stream=*/false);
+    CHECK(completion->initial_metadata_received());
+    FeedData(&call, Frame("payload"));
+    call.OnTrailers({{"grpc-status", "0"},
+                     {"x-multi-bin", "AAE, AAI=,\tAAM"},
+                     {"x-empty-bin", ""},
+                     {"x-note", "AB"}});
+    call.OnClose(0);
+
+    const CallState::Result& r = call.Wait();
+    CHECK(protocol_errors == 0);
+    CHECK(r.code == StatusCode::kOk);
+    CHECK(r.response == "payload");
+  }
 }  // TEST_SUITE("call_state")

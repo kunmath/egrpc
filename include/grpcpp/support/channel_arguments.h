@@ -1,8 +1,8 @@
 // egrpc grpcpp shim — grpc::ChannelArguments (design §4.5): accept-and-
 // ignore unknown args; CreateCustomChannel honors the keepalive args
 // (§5.2), the reconnect backoff args (§5.3), the max message sizes, the
-// primary user-agent prefix, the default authority, and the SSL target name
-// override. The
+// primary user-agent prefix, the client idle timeout, the default authority,
+// and the SSL target name override. The
 // GRPC_ARG_* names are upstream's channel-arg keys (normally from
 // grpc/impl/channel_arg_names.h), defined here so user code compiles
 // unchanged.
@@ -35,8 +35,15 @@
 #ifndef GRPC_ARG_MAX_SEND_MESSAGE_LENGTH
 #define GRPC_ARG_MAX_SEND_MESSAGE_LENGTH "grpc.max_send_message_length"
 #endif
+#ifndef GRPC_ARG_PRIMARY_USER_AGENT_STRING
+#define GRPC_ARG_PRIMARY_USER_AGENT_STRING "grpc.primary_user_agent"
+#endif
+// Pre-upstream-name alias kept for source compatibility with older egrpc code.
 #ifndef GRPC_ARG_PRIMARY_USER_AGENT
-#define GRPC_ARG_PRIMARY_USER_AGENT "grpc.primary_user_agent"
+#define GRPC_ARG_PRIMARY_USER_AGENT GRPC_ARG_PRIMARY_USER_AGENT_STRING
+#endif
+#ifndef GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS
+#define GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS "grpc.client_idle_timeout_ms"
 #endif
 #ifndef GRPC_ARG_DEFAULT_AUTHORITY
 #define GRPC_ARG_DEFAULT_AUTHORITY "grpc.default_authority"
@@ -56,7 +63,7 @@ class ChannelArguments {
   void SetMaxReceiveMessageSize(int size) { SetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, size); }
   void SetMaxSendMessageSize(int size) { SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, size); }
   void SetUserAgentPrefix(const std::string& user_agent_prefix) {
-    SetString(GRPC_ARG_PRIMARY_USER_AGENT, user_agent_prefix);
+    SetString(GRPC_ARG_PRIMARY_USER_AGENT_STRING, user_agent_prefix);
   }
   // TESTING ONLY upstream: verify the server certificate against `name`
   // instead of the target host (also the default :authority).

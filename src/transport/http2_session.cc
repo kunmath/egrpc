@@ -461,8 +461,11 @@ void Http2Session::OnCallsStarting(TimePoint now) {
 std::optional<Http2Session::TimePoint> Http2Session::NextKeepaliveDeadline(
     TimePoint /*now*/) const {
   if (session_ == nullptr) return std::nullopt;
-  if (!options_.keepalive_permit_without_calls && active_streams_ == 0) return std::nullopt;
+  // A PING already in flight keeps its watchdog even if the last stream
+  // just ended (upstream behavior): a peer that died mid-call is detected
+  // while idle rather than by the next call.
   if (ping_outstanding_) return ping_sent_ + options_.keepalive_timeout;
+  if (!options_.keepalive_permit_without_calls && active_streams_ == 0) return std::nullopt;
   return last_read_ + options_.keepalive_time;
 }
 

@@ -14,6 +14,7 @@ import codecs
 import os
 import select
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -405,13 +406,23 @@ class _ScriptedFrontend:
         ``hold_ms``, then close both sides -- an established READY
         connection that is then lost. With ``delay_ms`` the proxy first
         sits on the client's bytes that long (a slow but working path).
-    Records per-connection {"action", "accepted", "closed"} (monotonic s).
+      - "tls_hold": complete a TLS handshake (``tls_certs``, ALPN h2), then
+        read and discard until the client closes or stop() -- a peer that
+        never sends HTTP/2 SETTINGS.
+    ``set_default()`` changes the action for later connections.
+    Records per-connection {"action", "accepted", "tls_done", "closed"}
+    (monotonic s).
     """
 
     def __init__(self, script=(), default="reject", backend_port=None, hold_ms=0,
-                 delay_ms=0):
+                 delay_ms=0, tls_certs=None):
         self._script = list(script)
         self._default = default
+        self._tls_ctx = None
+        if tls_certs is not None:
+            self._tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self._tls_ctx.load_cert_chain(certfile=tls_certs.cert, keyfile=tls_certs.key)
+            self._tls_ctx.set_alpn_protocols(["h2"])
         self._backend_port = backend_port
         self._hold_s = hold_ms / 1000.0
         self._delay_s = delay_ms / 1000.0
@@ -437,6 +448,10 @@ class _ScriptedFrontend:
         with self._lock:
             return len(self._conns)
 
+    def set_default(self, action):
+        with self._lock:
+            self._default = action
+
     def _loop(self):
         while not self._stop.is_set():
             try:
@@ -448,7 +463,8 @@ class _ScriptedFrontend:
             with self._lock:
                 idx = len(self._conns)
                 action = self._script[idx] if idx < len(self._script) else self._default
-                rec = {"action": action, "accepted": time.monotonic(), "closed": None}
+                rec = {"action": action, "accepted": time.monotonic(), "tls_done": None,
+                       "closed": None}
                 self._conns.append(rec)
             t = threading.Thread(target=self._serve, args=(conn, action, rec), daemon=True)
             self._threads.append(t)
@@ -474,6 +490,25 @@ class _ScriptedFrontend:
         elif action == "hold":
             self._stop.wait()
             self._close(rec, conn)
+        elif action == "tls_hold":
+            try:
+                conn.settimeout(5.0)
+                tls = self._tls_ctx.wrap_socket(conn, server_side=True)
+            except (ssl.SSLError, OSError):
+                self._close(rec, conn)
+                return
+            with self._lock:
+                rec["tls_done"] = time.monotonic()
+            tls.settimeout(0.05)
+            while not self._stop.is_set():
+                try:
+                    if not tls.recv(65536):
+                        break
+                except socket.timeout:
+                    continue
+                except (ssl.SSLError, OSError):
+                    break
+            self._close(rec, tls)
         elif action == "hold_then_close":
             self._stop.wait(self._hold_s)
             self._close(rec, conn)
@@ -918,24 +953,14 @@ def test_refused_address_then_real_server_connects_at_once(certs, probe_bin):
     assert kv["CONNECT_ATTEMPTS"] == "1", _fail_msg(result)
 
 
-@pytest.mark.parametrize("wait_for_ready", ["1", "0"])
-def test_ready_then_goaway_without_streams_is_paced_by_backoff(
-    certs, probe_bin, wait_for_ready
-):
-    """Every connection reaches READY (server SETTINGS) and is immediately
-    GOAWAY(last_stream_id=0)'d before any stream is opened. Such a
-    connection did no work, so losing it consumes backoff (200, 400,
-    800 ms ... measured from attempt start) instead of reconnecting at once;
-    the channel stays IDLE meanwhile and the queued call -- wait-for-ready
-    or fail-fast alike -- waits, ending DEADLINE_EXCEEDED after 3 s instead
-    of driving a reconnect storm. (Connections that carried a stream still
-    reconnect at once: see the max_connection_age test, zero failures.)"""
+def _run_settings_then_goaway(certs, probe_bin, wait_for_ready, wait_ms, gap_ms):
     with H2TestServer(certs.cert, certs.key, mode="settings_then_goaway") as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "call_loop",
             "--host", "127.0.0.1",
             "--wait-for-ready", wait_for_ready,
-            "--wait-ms", "1",  # exactly one call
+            "--wait-ms", str(wait_ms),
+            "--gap-ms", str(gap_ms),
             "--initial-backoff-ms", "200",
             "--max-backoff-ms", "10000",
             "--multiplier", "2",
@@ -946,8 +971,6 @@ def test_ready_then_goaway_without_streams_is_paced_by_backoff(
     kv = _checked(result)
     accepted = [c["accepted"] for c in conns]
     msg = "accept gaps (ms): {}{}".format(_gaps_ms(accepted), _fail_msg(result))
-    assert kv["CALLS"] == "1", msg
-    assert kv["FIRST_FAILURE_STATUS"] == str(_DEADLINE_EXCEEDED), msg
     assert all(c["goaway_sent"] is not None for c in conns), msg
     # Attempts at ~0, 200, 600, 1400 (next at 3000): bounded, no storm.
     attempts = int(kv["CONNECT_ATTEMPTS"])
@@ -959,6 +982,305 @@ def test_ready_then_goaway_without_streams_is_paced_by_backoff(
     if len(g) >= 3:
         assert g[2] >= 680, msg
     assert g[1] > g[0] + 100, msg
+    # Each lost connection was a failed attempt: still in (sticky)
+    # TRANSIENT_FAILURE between the paced attempts.
+    assert kv["STATE_AT_END"] == "TRANSIENT_FAILURE", msg
+    return kv, msg
+
+
+def test_ready_then_goaway_without_streams_is_paced_by_backoff_wait_for_ready(
+    certs, probe_bin
+):
+    """Every connection reaches READY (server SETTINGS) and is immediately
+    GOAWAY(last_stream_id=0)'d before any stream is opened. Such a
+    connection did no work, so losing it counts as a failed attempt:
+    TRANSIENT_FAILURE + backoff (200, 400, 800 ms ... measured from attempt
+    start) instead of an immediate reconnect. The queued wait-for-ready call
+    waits through it, ending DEADLINE_EXCEEDED after 3 s, without driving a
+    reconnect storm. (Connections that carried a stream still reconnect at
+    once: see the max_connection_age test, zero failures.)"""
+    kv, msg = _run_settings_then_goaway(certs, probe_bin, "1", wait_ms=1, gap_ms=0)
+    assert kv["CALLS"] == "1", msg
+    assert kv["FIRST_FAILURE_STATUS"] == str(_DEADLINE_EXCEEDED), msg
+
+
+def test_ready_then_goaway_without_streams_fails_fail_fast_calls_fast(certs, probe_bin):
+    """Same server, fail-fast calls back to back for 2.5 s: each lost
+    connection is a failed attempt (TRANSIENT_FAILURE), so fail-fast calls
+    fail UNAVAILABLE at once instead of queueing for the next paced attempt
+    -- and their volume never speeds up the backoff-paced reconnects."""
+    kv, msg = _run_settings_then_goaway(certs, probe_bin, "0", wait_ms=2500, gap_ms=20)
+    calls = int(kv["CALLS"])
+    assert calls >= 20, msg
+    assert kv["OK_CALLS"] == "0", msg
+    assert kv["FAILURES"] == str(calls), msg
+    assert kv["FIRST_FAILURE_STATUS"] == str(_UNAVAILABLE), msg
+    assert "GOAWAY" in kv["FIRST_FAILURE_MESSAGE"], msg
+    assert int(kv["FIRST_FAILURE_MS"]) < 1000, msg
+    # No call waited for a paced attempt (the gaps grow to 800 ms; a call
+    # queued for one would wait hundreds of ms).
+    assert int(kv["MAX_CALL_MS"]) < 400, msg
+
+
+# --- Sticky TRANSIENT_FAILURE / ResetConnectionBackoff / idle / preferred ------
+
+
+def _communicate(proc, acc):
+    try:
+        out, err = proc.communicate(timeout=_PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    return subprocess.CompletedProcess(proc.args, proc.returncode, acc + out, err)
+
+
+def _popen_probe(probe_bin, certs, port, mode, *extra_args):
+    return subprocess.Popen(
+        _probe_cmd(probe_bin, certs, port, mode, *extra_args),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def test_sticky_transient_failure_fails_fast_during_retries(certs, probe_bin):
+    """gRFC A62 sticky TRANSIENT_FAILURE. The peer accepts TCP but never
+    speaks TLS, so every attempt fails at the 1.5 s connect timeout. The
+    first fail-fast call waits for attempt 1 and fails UNAVAILABLE after
+    ~1.5 s. Attempt 2 then runs (internally CONNECTING) but the channel
+    keeps reporting TRANSIENT_FAILURE, so a fail-fast call issued during it
+    fails in well under the connect timeout, while a wait-for-ready call
+    queues. Once the peer becomes a real server, the queued call succeeds and
+    the channel goes READY -- with no CONNECTING/IDLE reported in between."""
+    with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok") as backend, \
+            _ScriptedFrontend(default="hold", backend_port=backend.port,
+                              hold_ms=60000) as front:
+        proc = _popen_probe(
+            probe_bin, certs, front.port, "sticky_tf",
+            "--host", "127.0.0.1",
+            "--connect-timeout-ms", "1500",
+            "--initial-backoff-ms", "300",
+            "--max-backoff-ms", "300",
+            "--jitter", "0",
+            "--deadline-ms", "5000",
+        )
+        out = _read_lines_until(proc, lambda ln: ln.startswith("SWITCH=1"), 15.0)
+        # Attempt 2's TCP connect completed via the listen backlog; wait for
+        # the frontend to accept it (as "hold") before switching to "proxy".
+        deadline = time.monotonic() + 1.0
+        while front.accepted < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        accepted_at_switch = front.accepted
+        front.set_default("proxy")
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        result = _communicate(proc, out)
+        conns = front.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(conns, _fail_msg(result))
+
+    assert kv["CALL1_STATUS"] == str(_UNAVAILABLE), msg
+    assert 1300 <= int(kv["CALL1_ELAPSED_MS"]) < 3000, msg
+    assert kv["STATE_AFTER_CALL1"] == "TRANSIENT_FAILURE", msg
+    assert kv["ATTEMPT2_STARTED"] == "1", msg
+    assert kv["STATE_DURING_ATTEMPT2"] == "TRANSIENT_FAILURE", msg
+    assert accepted_at_switch >= 2, msg
+
+    assert kv["FF_STATUS"] == str(_UNAVAILABLE), msg
+    assert kv["FF_ORIGIN"] == "local", msg
+    assert int(kv["FF_ELAPSED_MS"]) < 200, msg
+    assert kv["FF_MESSAGE"] != "-", msg
+    assert kv["STATE_AFTER_FF"] == "TRANSIENT_FAILURE", msg
+    assert kv["WFR_DONE_BEFORE_SWITCH"] == "0", msg
+
+    assert kv["WFR_STATUS"] == str(_OK), msg
+    assert kv["WFR_NAME"] == "ok-conn-1", msg
+    assert kv["STATE_AT_END"] == "READY", msg
+    # Every published state, in order: TRANSIENT_FAILURE throughout the
+    # retries until READY.
+    assert kv["STATES"] == "IDLE,CONNECTING,TRANSIENT_FAILURE,READY", msg
+    assert int(kv["CONNECT_ATTEMPTS"]) >= 3, msg
+
+
+def test_reset_connection_backoff_reconnects_at_once(certs, probe_bin):
+    """Call 1 fails against a closed port: TRANSIENT_FAILURE with a 10 s
+    reconnect backoff. The server then starts; the channel stays in
+    TRANSIENT_FAILURE (no attempt) until ResetConnectionBackoff(), which
+    connects immediately. On a READY channel the reset changes nothing."""
+    port = _reserve_port()
+    proc = _popen_probe(
+        probe_bin, certs, port, "reset_backoff",
+        "--host", "127.0.0.1",
+        "--initial-backoff-ms", "10000",
+        "--max-backoff-ms", "10000",
+        "--jitter", "0",
+        "--wait-ms", "300",
+        "--deadline-ms", "3000",
+    )
+    try:
+        out = _read_lines_until(proc, lambda ln: ln.startswith("READY_FOR_SERVER=1"), 10.0)
+        with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok", port=port) as srv:
+            proc.stdin.write("go\n")
+            proc.stdin.flush()
+            result = _communicate(proc, out)
+            conns = srv.connections
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    kv = _checked(result)
+    msg = "conns={}{}".format(len(conns), _fail_msg(result))
+    assert kv["CALL1_STATUS"] == str(_UNAVAILABLE), msg
+    assert kv["STATE_AFTER_CALL1"] == "TRANSIENT_FAILURE", msg
+    assert kv["STATE_BEFORE_RESET"] == "TRANSIENT_FAILURE", msg
+    assert kv["CONNECT_ATTEMPTS_BEFORE_RESET"] == "1", msg
+    assert kv["RESET_READY"] == "1", msg
+    assert int(kv["RESET_TO_READY_MS"]) < 2000, msg
+    assert kv["CONNECT_ATTEMPTS_AFTER_RESET"] == "2", msg
+    assert kv["CALL2_STATUS"] == str(_OK), msg
+    assert kv["CALL2_NAME"] == "ok-conn-1", msg
+    assert kv["STATE_AFTER_READY_RESET"] == "READY", msg
+    assert kv["CONNECT_ATTEMPTS"] == "2", msg
+    assert len(conns) == 1, msg
+
+
+@pytest.mark.parametrize("stability_ms,want_state,want_status", [
+    ("300", "IDLE", _OK),
+    # Control: the same loss before the threshold is a failed attempt.
+    ("5000", "TRANSIENT_FAILURE", _UNAVAILABLE),
+])
+def test_reset_backoff_while_ready_keeps_ready_stability(
+    certs, probe_bin, stability_ms, want_state, want_status
+):
+    """ResetConnectionBackoff() while READY must keep the READY timestamp.
+    Connect without a call, reset the backoff, and ~800 ms later the server
+    GOAWAYs the connection, which never carried a stream. Past the 300 ms
+    ready_stability_threshold that is a lost stable connection: IDLE, and a
+    fail-fast call reconnects and succeeds (were the timestamp forgotten, it
+    would count as a failed attempt: TRANSIENT_FAILURE and UNAVAILABLE)."""
+    with H2TestServer(certs.cert, certs.key, mode="goaway_idle_then_ok", hold_ms=800) as srv:
+        result = _run_probe(
+            probe_bin, certs, srv.port, "reset_while_ready",
+            "--host", "127.0.0.1",
+            "--ready-stability-ms", stability_ms,
+            "--initial-backoff-ms", "3000",
+            "--max-backoff-ms", "3000",
+            "--jitter", "0",
+            "--deadline-ms", "2000",
+        )
+        conns = srv.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(conns, _fail_msg(result))
+    assert kv["READY"] == "1", msg
+    assert kv["STATE_AFTER_RESET"] == "READY", msg
+    assert kv["CONNECTION_LOST"] == "1", msg
+    assert int(kv["LOST_AFTER_MS"]) >= 500, msg
+    assert conns[0]["goaway_sent"] is not None, msg
+    assert conns[0]["requests"] == [], msg
+    assert kv["STATE_AFTER_LOSS"] == want_state, msg
+    assert kv["CALL1_STATUS"] == str(want_status), msg
+    if want_status == _OK:
+        assert kv["CALL1_NAME"] == "ok-conn-2", msg
+        assert kv["CONNECT_ATTEMPTS"] == "2", msg
+    else:
+        assert int(kv["CALL1_ELAPSED_MS"]) < 200, msg
+
+
+def test_client_idle_timeout_closes_with_goaway_and_goes_idle(certs, probe_bin):
+    """client_idle_timeout = 600 ms. Calls ~100 ms apart keep one connection
+    busy for 1.5 s. Once idle for 600 ms the client sends GOAWAY, closes, and
+    the channel is IDLE with no reconnect. RequestConnect() (GetState(true))
+    connects again from IDLE; that unused connection idles out too, and the
+    next call reconnects and succeeds."""
+    with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok") as srv:
+        result = _run_probe(
+            probe_bin, certs, srv.port, "idle_timeout",
+            "--host", "127.0.0.1",
+            "--idle-timeout-ms", "600",
+            "--wait-ms", "1500",
+            "--gap-ms", "100",
+            "--post-wait-ms", "700",
+            "--deadline-ms", "3000",
+        )
+        conns = srv.wait_for_connections(3, timeout=2.0)
+        srv.wait_for_goaways(2, timeout=2.0)
+        conns = srv.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(conns, _fail_msg(result))
+
+    busy = int(kv["BUSY_CALLS"])
+    assert busy >= 8, msg
+    assert kv["BUSY_FAILURES"] == "0", msg
+    # Activity kept the first connection open past the idle timeout.
+    assert kv["BUSY_NAMES"].split(",") == ["ok-conn-1"] * busy, msg
+    assert kv["CONNECT_ATTEMPTS_AFTER_BUSY"] == "1", msg
+
+    assert kv["WENT_IDLE"] == "1", msg
+    assert 450 <= int(kv["IDLE_AFTER_MS"]) < 2500, msg
+    assert kv["STATE_AFTER_IDLE_WAIT"] == "IDLE", msg
+    assert kv["CONNECT_ATTEMPTS_WHILE_IDLE"] == "1", msg
+
+    assert kv["REQUEST_CONNECT_READY"] == "1", msg
+    assert kv["CONNECT_ATTEMPTS_AFTER_REQUEST"] == "2", msg
+    assert kv["IDLE_AGAIN"] == "1", msg
+    assert 450 <= int(kv["IDLE_AGAIN_AFTER_MS"]) < 2500, msg
+
+    assert kv["CALL2_STATUS"] == str(_OK), msg
+    assert kv["CALL2_NAME"] == "ok-conn-3", msg
+    assert kv["CONNECT_ATTEMPTS"] == "3", msg
+
+    assert len(conns) == 3, msg
+    # The idle closes were graceful: the server got the client's GOAWAY.
+    assert len(conns[0]["goaways"]) >= 1, msg
+    assert len(conns[0]["requests"]) == busy, msg
+    assert len(conns[1]["goaways"]) >= 1, msg
+    assert conns[1]["requests"] == [], msg
+    assert len(conns[2]["requests"]) == 1, msg
+
+
+def test_preferred_address_requires_settings(certs, probe_bin):
+    """DNS yields [A, B]. Phase 1: A rejects, B serves, so B becomes the
+    preferred address. Phase 2: B rejects and A completes TLS + ALPN h2 but
+    never sends SETTINGS; the attempt fails at the connect timeout and A
+    must NOT become preferred. Phase 3: B serves again; the next attempt
+    tries B first and the wait-for-ready call succeeds quickly (were A
+    preferred, every attempt would stall on A until the deadline)."""
+    with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok") as backend, \
+            _ScriptedFrontend(default="reject", tls_certs=certs) as a, \
+            _ScriptedFrontend(default="proxy", backend_port=backend.port,
+                              hold_ms=300) as b:
+        proc = _popen_probe(
+            probe_bin, certs, b.port, "preferred_needs_settings",
+            "--host", "127.0.0.1",
+            "--addr-ports", "{},{}".format(a.port, b.port),
+            "--connect-timeout-ms", "800",
+            "--initial-backoff-ms", "100",
+            "--max-backoff-ms", "200",
+            "--jitter", "0",
+            "--deadline-ms", "6000",
+        )
+        out = _read_lines_until(proc, lambda ln: ln.startswith("PHASE1_DONE=1"), 10.0)
+        a.set_default("tls_hold")
+        b.set_default("reject")
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        out = _read_lines_until(proc, lambda ln: ln.startswith("PHASE2_DONE=1"), 15.0, [out])
+        b.set_default("proxy")
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        result = _communicate(proc, out)
+        a_conns, b_conns = a.connections, b.connections
+    kv = _checked(result)
+    msg = "a={} b={}{}".format(a_conns, b_conns, _fail_msg(result))
+
+    assert kv["CALL1_STATUS"] == str(_OK), msg
+    assert kv["CONNECTION_LOST"] == "1", msg
+    assert kv["CALL2_STATUS"] == str(_UNAVAILABLE), msg
+    # A really completed TLS (it was reached and is a TLS+ALPN h2 peer).
+    assert any(c["action"] == "tls_hold" and c["tls_done"] is not None for c in a_conns), msg
+    assert kv["CALL3_STATUS"] == str(_OK), msg
+    assert int(kv["CALL3_ELAPSED_MS"]) < 3000, msg
 
 
 # --- Failure origin -------------------------------------------------------------

@@ -331,9 +331,20 @@ void ChannelImpl::Shutdown() {
 
 void ChannelImpl::SetState(ConnectivityState state) {
   state_ = state;
+  if (state == ConnectivityState::kTransientFailure) sticky_tf_ = true;
+  if (state == ConnectivityState::kReady || state == ConnectivityState::kIdle ||
+      state == ConnectivityState::kShutdown) {
+    sticky_tf_ = false;
+  }
+  // gRFC A62 sticky TRANSIENT_FAILURE: retries after a failed attempt are
+  // still reported (and admitted) as TRANSIENT_FAILURE until one succeeds.
+  const ConnectivityState published = (state == ConnectivityState::kConnecting && sticky_tf_)
+                                          ? ConnectivityState::kTransientFailure
+                                          : state;
   {
     std::lock_guard<std::mutex> lock(state_mu_);
-    state_snapshot_.store(state, std::memory_order_release);
+    if (state_snapshot_.load(std::memory_order_relaxed) == published) return;
+    state_snapshot_.store(published, std::memory_order_release);
   }
   state_cv_.notify_all();
 }
@@ -341,7 +352,17 @@ void ChannelImpl::SetState(ConnectivityState state) {
 void ChannelImpl::RequestConnect() {
   if (!loop_ok_ || shutting_down_.load(std::memory_order_acquire)) return;
   loop_.Post([this] {
-    if (state_ == ConnectivityState::kIdle && reconnect_timer_ == 0) StartConnecting();
+    if (state_ == ConnectivityState::kIdle) StartConnecting();
+  });
+}
+
+void ChannelImpl::ResetConnectionBackoff() {
+  if (!loop_ok_ || shutting_down_.load(std::memory_order_acquire)) return;
+  loop_.Post([this] {
+    backoff_.ResetAttempts();
+    if (state_ == ConnectivityState::kTransientFailure && reconnect_timer_ != 0) {
+      StartConnecting();  // cancels reconnect_timer_
+    }
   });
 }
 
@@ -369,7 +390,8 @@ void ChannelImpl::HandleNewCall(PendingCall pc) {
   // §4.4 admission table (gRFC A62): fail-fast calls fail immediately only
   // in TRANSIENT_FAILURE. While a READY connection drains after GOAWAY they
   // queue for its replacement, like wait-for-ready calls.
-  if (!pc.wait_for_ready && state_ == ConnectivityState::kTransientFailure) {
+  if (!pc.wait_for_ready && (state_ == ConnectivityState::kTransientFailure ||
+                             (state_ == ConnectivityState::kConnecting && sticky_tf_))) {
     CloseCompletionLocal(pc.completion, StatusCode::kUnavailable, last_failure_detail_);
     return;
   }
@@ -385,9 +407,7 @@ void ChannelImpl::HandleNewCall(PendingCall pc) {
   switch (state_) {
     case ConnectivityState::kIdle:
       pending_calls_.push_back(std::move(pc));
-      // A throttled reconnect after an unproductive connection is already
-      // scheduled; the call waits for it.
-      if (reconnect_timer_ == 0) StartConnecting();
+      StartConnecting();
       return;
     case ConnectivityState::kConnecting:
     case ConnectivityState::kTransientFailure:
@@ -539,7 +559,7 @@ void ChannelImpl::StartConnecting() {
   if (state_ == ConnectivityState::kShutdown || shutting_down_.load(std::memory_order_acquire)) {
     return;
   }
-  for (TimerId* t : {&reconnect_timer_, &connect_timer_, &address_timer_}) {
+  for (TimerId* t : {&reconnect_timer_, &connect_timer_, &address_timer_, &idle_timer_}) {
     if (*t != 0) {
       loop_.CancelTimer(*t);
       *t = 0;
@@ -557,6 +577,7 @@ void ChannelImpl::StartConnecting() {
   goaway_too_many_pings_applied_ = false;
   goaway_last_stream_id_ = std::numeric_limits<int32_t>::max();
   connection_carried_call_ = false;
+  connected_address_index_ = SIZE_MAX;
   read_yield_pending_ = false;
   write_yield_pending_ = false;
   pump_scheduled_ = false;
@@ -689,7 +710,8 @@ void ChannelImpl::HandleConnectStatus(TlsSocket::IoStatus st, size_t prev_remain
   }
   if (st == TlsSocket::IoStatus::kOk) {
     const size_t index = sock_->address_count() - sock_->remaining_addresses() - 1;
-    if (index < attempt_addresses_.size()) preferred_address_ = attempt_addresses_[index];
+    // Committed as preferred_address_ only once the peer's SETTINGS arrive.
+    connected_address_index_ = index;
     // Keep connect_timer_ armed (and state CONNECTING) until the server's
     // initial HTTP/2 SETTINGS arrives, so a peer that completes TLS/ALPN but
     // never speaks HTTP/2 still times out.
@@ -709,6 +731,11 @@ void ChannelImpl::StartSession() {
     }
     if (state_ == ConnectivityState::kConnecting) {
       SetState(ConnectivityState::kReady);
+      if (connected_address_index_ < attempt_addresses_.size()) {
+        preferred_address_ = attempt_addresses_[connected_address_index_];
+      }
+      last_call_activity_ = steady_clock::now();
+      ArmIdleTimer();
       backoff_.OnReady(steady_clock::now());
     }
     SchedulePumpPendingCalls();
@@ -758,11 +785,13 @@ void ChannelImpl::StartSession() {
         // reading: SSL_read_ex is independent of a pending SSL_write_ex, and
         // inbound PING acks, WINDOW_UPDATEs, trailers, and GOAWAY must still
         // be processed while the upload is stalled.
-        if (tls_write_pending_) {
-          return static_cast<short>(tls_write_wants_read_ ? POLLIN : (POLLIN | POLLOUT));
-        }
+        // A read waiting on POLLOUT takes precedence: OnSocketReady() can
+        // make no progress on POLLIN alone then, so polling it would spin.
         if (tls_read_wants_write_) {
           return static_cast<short>(POLLOUT);
+        }
+        if (tls_write_pending_) {
+          return static_cast<short>(tls_write_wants_read_ ? POLLIN : (POLLIN | POLLOUT));
         }
         short events = POLLIN;
         if (h2_ != nullptr && h2_->WantWrite()) events |= POLLOUT;
@@ -982,7 +1011,12 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
   // server certificate this connection verified.
   if (!pc.authority.empty()) {
     const std::string call_host = AuthorityHost(pc.authority);
-    if (call_host != sock_->tls_name() && !sock_->PeerMatchesHost(call_host)) {
+    // Upstream SslCheckCallHost also admits the security connector's target
+    // name (compared against the raw :authority) when an SSL target name
+    // override is configured.
+    const bool original_target = !options_.ssl_override_target_name.empty() &&
+                                 pc.authority == options_.ssl_override_target_name;
+    if (call_host != sock_->tls_name() && !original_target && !sock_->PeerMatchesHost(call_host)) {
       cancel_pending_timer();
       CloseCompletionLocal(pc.completion, StatusCode::kUnauthenticated,
                            "call host \"" + call_host + "\" does not match SSL server name");
@@ -1049,6 +1083,7 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
     }
     std::unique_ptr<CallState> c = std::move(it->second);
     active_calls_.erase(it);
+    last_call_activity_ = steady_clock::now();
     const int32_t sid = c->stream_id();
     // The wire RPC has finished; cancel the deadline timer immediately even if
     // buffered messages are still draining locally.
@@ -1095,6 +1130,7 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
   }
   call->OnSubmitted(stream_id);
   connection_carried_call_ = true;
+  last_call_activity_ = steady_clock::now();
   active_calls_.emplace(cid, std::move(call));
   UpdateMax(max_active_calls_, active_calls_.size());
 }
@@ -1221,6 +1257,36 @@ void ChannelImpl::DrainSocket() {
   }
 }
 
+void ChannelImpl::ArmIdleTimer() {
+  if (idle_timer_ != 0) {
+    loop_.CancelTimer(idle_timer_);
+    idle_timer_ = 0;
+  }
+  if (options_.client_idle_timeout <= milliseconds(0) || state_ != ConnectivityState::kReady) {
+    return;
+  }
+  const auto now = steady_clock::now();
+  const auto due = last_call_activity_ + options_.client_idle_timeout;
+  const auto delay = due > now ? due - now : steady_clock::duration::zero();
+  idle_timer_ = loop_.AddTimer(delay, [this] {
+    idle_timer_ = 0;
+    if (!HasLiveSession() || state_ != ConnectivityState::kReady) return;
+    const auto now = steady_clock::now();
+    if (!active_calls_.empty() || !pending_calls_.empty()) {
+      last_call_activity_ = now;  // busy: the idle clock starts after these
+    } else if (now - last_call_activity_ >= options_.client_idle_timeout) {
+      // Upstream client idle timeout: close with GOAWAY and go IDLE; the
+      // next call reconnects. A voluntary close, never backoff-paced.
+      connection_carried_call_ = true;
+      h2_->Terminate();
+      FlushOutput();
+      if (HasLiveSession()) EnterTransientFailure("client idle timeout");
+      return;
+    }
+    ArmIdleTimer();
+  });
+}
+
 void ChannelImpl::RearmKeepalive() {
   if (state_ != ConnectivityState::kReady || h2_ == nullptr) return;
   if (keepalive_timer_ != 0) {
@@ -1250,7 +1316,13 @@ void ChannelImpl::EnterTransientFailure(std::string detail) {
   // peer close, keepalive death, socket error — is not a failed connection
   // attempt. The channel goes IDLE and, if calls are queued, reconnects at
   // once without backoff; only a failed attempt enters TRANSIENT_FAILURE.
-  const bool lost_ready_connection = state_ == ConnectivityState::kReady;
+  //
+  // Exception (anti-flap): a connection that never carried a stream and
+  // was READY for less than ready_stability_threshold (e.g. a server that
+  // sends SETTINGS then GOAWAY every time) counts as a failed attempt.
+  const bool lost_ready_connection =
+      state_ == ConnectivityState::kReady &&
+      (connection_carried_call_ || backoff_.CheckAndResetIfStable(steady_clock::now()));
   SetState(lost_ready_connection ? ConnectivityState::kIdle : ConnectivityState::kTransientFailure);
   last_failure_detail_ = std::move(detail);
 
@@ -1287,34 +1359,16 @@ void ChannelImpl::EnterTransientFailure(std::string detail) {
   if (lost_ready_connection) {
     // Every queued call (fail-fast included) waits for the new connection;
     // it fails only if that attempt fails (TRANSIENT_FAILURE).
-    const auto now = steady_clock::now();
-    if (connection_carried_call_ || backoff_.CheckAndResetIfStable(now)) {
-      // The connection did useful work (or was READY long enough): reconnect
-      // at once. Deferred so callers unwinding from the old transport never
-      // observe a new one. Any flapping this allows is bounded by the call
-      // rate, since every cycle carried at least one RPC.
-      backoff_.OnConnectionLost(now);
-      if (!pending_calls_.empty()) {
-        loop_.ScheduleNextTurn([this] {
-          if (state_ == ConnectivityState::kIdle && reconnect_timer_ == 0 &&
-              !pending_calls_.empty()) {
-            StartConnecting();
-          }
-        });
-      }
-      return;
+    // The connection did useful work (or was READY long enough): reconnect
+    // at once. Deferred so callers unwinding from the old transport never
+    // observe a new one. Any flapping this allows is bounded by the call
+    // rate, since every cycle carried at least one RPC.
+    backoff_.OnConnectionLost(steady_clock::now());
+    if (!pending_calls_.empty()) {
+      loop_.ScheduleNextTurn([this] {
+        if (state_ == ConnectivityState::kIdle && !pending_calls_.empty()) StartConnecting();
+      });
     }
-    // A short-lived connection that never carried a call (e.g. a server
-    // that sends SETTINGS then GOAWAY every time) counts as a failed attempt
-    // for pacing, so it cannot drive a reconnect loop. The channel stays
-    // IDLE (fail-fast calls queue rather than fail) until the timer fires.
-    const Backoff::Step step = backoff_.OnFailure(now);
-    const auto elapsed = std::chrono::duration_cast<milliseconds>(now - attempt_started_);
-    const milliseconds delay = step.delay > elapsed ? step.delay - elapsed : milliseconds(0);
-    reconnect_timer_ = loop_.AddTimer(delay, [this] {
-      reconnect_timer_ = 0;
-      if (state_ == ConnectivityState::kIdle && !pending_calls_.empty()) StartConnecting();
-    });
     return;
   }
 
@@ -1361,7 +1415,7 @@ void ChannelImpl::FatalLoopExit(std::string detail) {
 
 void ChannelImpl::CancelTimersAndUnwatch() {
   for (TimerId* t : {&connect_timer_, &keepalive_timer_, &reconnect_timer_, &goaway_drain_timer_,
-                     &address_timer_}) {
+                     &address_timer_, &idle_timer_}) {
     if (*t != 0) {
       loop_.CancelTimer(*t);
       *t = 0;

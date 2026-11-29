@@ -8,17 +8,25 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/channel_impl.h"
@@ -150,6 +158,171 @@ TlsConfig CaBundleConfig(const std::string& ca_bundle_pem) {
 }
 
 constexpr char kGarbageCert[] = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+// Self-signed P-256 server identity with subject CN `cn` and, unless `san`
+// is null, a subjectAltName extension (OpenSSL config syntax, e.g.
+// "IP:127.0.0.1" or "DNS:a.example,DNS:b.example"). Trusted directly as its
+// own CA by the client in the name-check tests.
+Identity MakeServerIdentity(const char* cn, const char* san) {
+  Identity id;
+  EVP_PKEY* pkey = EVP_EC_gen("P-256");
+  REQUIRE(pkey != nullptr);
+  X509* x = X509_new();
+  REQUIRE(x != nullptr);
+  X509_set_version(x, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(x), 7);
+  X509_gmtime_adj(X509_getm_notBefore(x), -60);
+  X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+  X509_set_pubkey(x, pkey);
+  X509_NAME* name = X509_get_subject_name(x);
+  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn),
+                             -1, -1, 0);
+  X509_set_issuer_name(x, name);
+  X509V3_CTX v3;
+  X509V3_set_ctx_nodb(&v3);
+  X509V3_set_ctx(&v3, x, x, nullptr, nullptr, 0);
+  X509_EXTENSION* bc = X509V3_EXT_conf_nid(nullptr, &v3, NID_basic_constraints, "critical,CA:TRUE");
+  REQUIRE(bc != nullptr);
+  REQUIRE(X509_add_ext(x, bc, -1) == 1);
+  X509_EXTENSION_free(bc);
+  if (san != nullptr) {
+    X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &v3, NID_subject_alt_name, san);
+    REQUIRE(ext != nullptr);
+    REQUIRE(X509_add_ext(x, ext, -1) == 1);
+    X509_EXTENSION_free(ext);
+  }
+  REQUIRE(X509_sign(x, pkey, EVP_sha256()) > 0);
+
+  BIO* cert_bio = BIO_new(BIO_s_mem());
+  REQUIRE(PEM_write_bio_X509(cert_bio, x) == 1);
+  id.cert_pem = BioToString(cert_bio);
+  BIO* key_bio = BIO_new(BIO_s_mem());
+  REQUIRE(PEM_write_bio_PrivateKey(key_bio, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+  id.key_pem = BioToString(key_bio);
+  X509_free(x);
+  EVP_PKEY_free(pkey);
+  return id;
+}
+
+// Loopback TLS server (ALPN h2) presenting `id`: completes handshakes, then
+// reads and discards until the client closes. Never speaks HTTP/2 (the
+// name-check tests only need the TLS layer). Connections are served one at
+// a time on a background thread with SIGPIPE blocked.
+class LoopbackTlsServer {
+ public:
+  explicit LoopbackTlsServer(const Identity& id) {
+    ctx_ = SSL_CTX_new(TLS_server_method());
+    REQUIRE(ctx_ != nullptr);
+    BIO* cb = BIO_new_mem_buf(id.cert_pem.data(), static_cast<int>(id.cert_pem.size()));
+    X509* cert = PEM_read_bio_X509(cb, nullptr, nullptr, nullptr);
+    BIO_free(cb);
+    REQUIRE(cert != nullptr);
+    BIO* kb = BIO_new_mem_buf(id.key_pem.data(), static_cast<int>(id.key_pem.size()));
+    EVP_PKEY* key = PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr);
+    BIO_free(kb);
+    REQUIRE(key != nullptr);
+    REQUIRE(SSL_CTX_use_certificate(ctx_, cert) == 1);
+    REQUIRE(SSL_CTX_use_PrivateKey(ctx_, key) == 1);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    SSL_CTX_set_alpn_select_cb(ctx_, AlpnSelectH2, nullptr);
+
+    fd_ = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(fd_ >= 0);
+    const int one = 1;
+    setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(bind(fd_, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+    REQUIRE(listen(fd_, 8) == 0);
+    socklen_t len = sizeof(sa);
+    REQUIRE(getsockname(fd_, reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+    addr_.len = sizeof(sockaddr_in);
+    std::memcpy(&addr_.addr, &sa, sizeof(sa));
+    thread_ = std::thread([this] { Run(); });
+  }
+  ~LoopbackTlsServer() {
+    stop_.store(true);
+    thread_.join();
+    close(fd_);
+    SSL_CTX_free(ctx_);
+  }
+  LoopbackTlsServer(const LoopbackTlsServer&) = delete;
+  LoopbackTlsServer& operator=(const LoopbackTlsServer&) = delete;
+
+  const ResolvedAddress& address() const { return addr_; }
+
+ private:
+  static int AlpnSelectH2(SSL*, const unsigned char** out, unsigned char* outlen,
+                          const unsigned char* in, unsigned int inlen, void*) {
+    for (unsigned int i = 0; i < inlen;) {
+      const unsigned int n = in[i];
+      if (n == 2 && i + 1 + n <= inlen && std::memcmp(in + i + 1, "h2", 2) == 0) {
+        *out = in + i + 1;
+        *outlen = 2;
+        return SSL_TLSEXT_ERR_OK;
+      }
+      i += n + 1;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+  }
+
+  void Run() {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+    while (!stop_.load()) {
+      pollfd p{fd_, POLLIN, 0};
+      if (poll(&p, 1, 20) <= 0) continue;
+      const int c = accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
+      if (c < 0) continue;
+      timeval tv{};
+      tv.tv_sec = 2;  // bound a stuck handshake
+      setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      SSL* ssl = SSL_new(ctx_);
+      SSL_set_fd(ssl, c);
+      if (SSL_accept(ssl) == 1) {
+        while (!stop_.load()) {
+          pollfd q{c, POLLIN, 0};
+          if (SSL_pending(ssl) == 0 && poll(&q, 1, 20) <= 0) continue;
+          char buf[4096];
+          if (SSL_read(ssl, buf, sizeof(buf)) <= 0) break;
+        }
+      }
+      ERR_clear_error();
+      SSL_free(ssl);
+      close(c);
+    }
+  }
+
+  SSL_CTX* ctx_ = nullptr;
+  int fd_ = -1;
+  ResolvedAddress addr_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+// Drives the connect + handshake to completion (kOk) or failure (kError),
+// bounded by a 5 s safety cap.
+TlsSocket::IoStatus DriveConnect(TlsSocket& s) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  TlsSocket::IoStatus st = TlsSocket::IoStatus::kWantWrite;
+  while (std::chrono::steady_clock::now() < deadline) {
+    st = PollAndContinue(s);
+    if (st != TlsSocket::IoStatus::kWantRead && st != TlsSocket::IoStatus::kWantWrite) break;
+  }
+  return st;
+}
+
+// Verification on, trusting only the server's own (self-signed) certificate.
+TlsConfig TrustOnly(const Identity& id, const std::string& name_override = "") {
+  TlsConfig c = CaBundleConfig(id.cert_pem);
+  c.server_name_override = name_override;
+  return c;
+}
 
 }  // namespace
 
@@ -422,5 +595,136 @@ TEST_SUITE("tls_socket") {
     CHECK(AuthorityHost("") == "");
     // Unterminated bracket: returned unchanged.
     CHECK(AuthorityHost("[::1") == "[::1");
+  }
+
+  // --- Certificate name checks (upstream tsi_ssl_peer_matches_name) --------
+
+  TEST_CASE("name check: CN is ignored when the certificate has any subjectAltName") {
+    // CN=localhost, but the only SAN is IP:127.0.0.1.
+    const Identity id = MakeServerIdentity("localhost", "IP:127.0.0.1");
+    LoopbackTlsServer server(id);
+    SUBCASE("handshake to \"localhost\" fails with a hostname mismatch") {
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(sock.state() == TlsSocket::State::kFailed);
+      CHECK(Contains(sock.error(), "certificate verification failed: hostname mismatch"));
+      CHECK(Contains(sock.error(), "'localhost'"));
+    }
+    SUBCASE("SSL target name override \"localhost\" fails the same way") {
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id, "localhost")));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "hostname mismatch"));
+    }
+    SUBCASE("the IP SAN verifies; the CN does not cover a per-call host") {
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      CHECK(sock.state() == TlsSocket::State::kConnected);
+      CHECK(sock.PeerMatchesHost("127.0.0.1"));
+      CHECK_FALSE(sock.PeerMatchesHost("localhost"));
+      CHECK_FALSE(sock.PeerMatchesHost("127.0.0.2"));
+    }
+  }
+
+  TEST_CASE("name check: CN is used when the certificate has no subjectAltName") {
+    const Identity id = MakeServerIdentity("localhost", nullptr);
+    LoopbackTlsServer server(id);
+    {
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      CHECK(sock.error().empty());
+      CHECK(sock.PeerMatchesHost("localhost"));
+      CHECK_FALSE(sock.PeerMatchesHost("other.example"));
+      // An IP literal never matches a CN.
+      CHECK_FALSE(sock.PeerMatchesHost("127.0.0.1"));
+    }
+    {
+      // A CN that does not match the name still fails.
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id, "other.example")));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "certificate verification failed"));
+    }
+  }
+
+  TEST_CASE("name check: only DNS/URI/email/IP SANs make the CN irrelevant") {
+    SUBCASE("otherName-only SAN: the CN still verifies") {
+      const Identity id = MakeServerIdentity("localhost", "otherName:1.2.3.4;UTF8:egrpc-test");
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      CHECK(sock.error().empty());
+      CHECK(sock.PeerMatchesHost("localhost"));
+      CHECK_FALSE(sock.PeerMatchesHost("other.example"));
+    }
+    SUBCASE("URI-only SAN: the CN is ignored") {
+      const Identity id = MakeServerIdentity("localhost", "URI:spiffe://test.example/svc");
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "hostname mismatch"));
+    }
+    SUBCASE("email-only SAN: the CN is ignored") {
+      const Identity id = MakeServerIdentity("localhost", "email:ops@test.example");
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "hostname mismatch"));
+    }
+  }
+
+  TEST_CASE("name check: DNS SAN still matches when a different CN is present") {
+    const Identity id = MakeServerIdentity("unrelated-cn", "DNS:localhost,IP:127.0.0.1");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+    REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+    CHECK(sock.PeerMatchesHost("localhost"));
+    CHECK(sock.PeerMatchesHost("127.0.0.1"));
+    CHECK_FALSE(sock.PeerMatchesHost("unrelated-cn"));
+  }
+
+  TEST_CASE("name check: partial wildcard SAN never matches, full wildcard does") {
+    SUBCASE("f*.test.example does not cover foo.test.example") {
+      const Identity id = MakeServerIdentity("partial", "DNS:f*.test.example,IP:127.0.0.1");
+      LoopbackTlsServer server(id);
+      {
+        TlsSocket sock;
+        REQUIRE(
+            sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id, "foo.test.example")));
+        CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+        CHECK(Contains(sock.error(), "certificate verification failed"));
+      }
+      {
+        TlsSocket sock;
+        REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+        REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+        CHECK_FALSE(sock.PeerMatchesHost("foo.test.example"));
+        CHECK_FALSE(sock.PeerMatchesHost("f.test.example"));
+      }
+    }
+    SUBCASE("control: *.test.example covers foo.test.example") {
+      const Identity id = MakeServerIdentity("full", "DNS:*.test.example,IP:127.0.0.1");
+      LoopbackTlsServer server(id);
+      {
+        TlsSocket sock;
+        REQUIRE(
+            sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id, "foo.test.example")));
+        CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      }
+      {
+        TlsSocket sock;
+        REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+        REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+        CHECK(sock.PeerMatchesHost("foo.test.example"));
+        CHECK_FALSE(sock.PeerMatchesHost("a.b.test.example"));
+      }
+    }
   }
 }  // TEST_SUITE("tls_socket")

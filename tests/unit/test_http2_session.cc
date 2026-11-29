@@ -2304,3 +2304,89 @@ TEST_CASE("Http2Session: local ResetStream and clean END_STREAM do not fire on_p
   CHECK(clean.close_err == Http2Session::kHttp2NoError);
   CHECK(clean.peer_reset_calls == 0);
 }
+
+TEST_CASE("Http2Session: an outstanding PING keeps its watchdog after the last stream ends") {
+  const auto base = Base();
+  Http2SessionOptions options = KeepaliveOpts();  // 60 s / 20 s
+  options.keepalive_permit_without_calls = false;
+
+  SUBCASE("unacked PING sent mid-call: dead at ping_sent + timeout even with no streams") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    client.OnCallsStarting(base);
+    StreamEvents events;
+    const int32_t sid = client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Stream"), "",
+                                                         events.Hooks());
+    REQUIRE(sid > 0);
+    PumpClientToServer(client, server.s);
+
+    REQUIRE(client.CheckKeepalive(AtSec(base, 60)) == KeepaliveAction::kPingSent);
+    REQUIRE(client.ping_outstanding());
+
+    // The call ends locally (cancel/deadline) with no further reads: the
+    // stream count drops to zero while the PING is still unanswered.
+    REQUIRE(client.ResetStream(sid));
+    PumpClientToServer(client, server.s);
+    REQUIRE(client.active_streams() == 0);
+    CHECK(client.ping_outstanding());
+
+    auto nkd = client.NextKeepaliveDeadline(AtSec(base, 61));
+    REQUIRE(nkd.has_value());
+    CHECK(*nkd == AtSec(base, 80));
+    CHECK(client.CheckKeepalive(At(base, 79999)) == KeepaliveAction::kNone);
+    CHECK(client.ping_outstanding());
+    CHECK(client.CheckKeepalive(AtSec(base, 80)) == KeepaliveAction::kDead);
+  }
+
+  SUBCASE("a read after the call ended still satisfies the outstanding PING") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    client.OnCallsStarting(base);
+    StreamEvents events;
+    const int32_t sid = client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Stream"), "",
+                                                         events.Hooks());
+    REQUIRE(sid > 0);
+    PumpClientToServer(client, server.s);
+    REQUIRE(client.CheckKeepalive(AtSec(base, 60)) == KeepaliveAction::kPingSent);
+    REQUIRE(client.ResetStream(sid));
+
+    // The PING (and the RST_STREAM) reach the server; its ack comes back.
+    PumpClientToServer(client, server.s);
+    REQUIRE(client.active_streams() == 0);
+    PumpServerToClient(server.s, client, AtSec(base, 61));
+    CHECK_FALSE(client.ping_outstanding());
+    CHECK(client.pings_acked() == 1);
+
+    // Back to the no-streams gate: no keepalive deadline, never dead.
+    CHECK(client.NextKeepaliveDeadline(AtSec(base, 61)) == std::nullopt);
+    CHECK(client.CheckKeepalive(AtSec(base, 600)) == KeepaliveAction::kNone);
+    CHECK_FALSE(client.ping_outstanding());
+  }
+
+  SUBCASE("control: no PING outstanding when the last stream ends -> no deadline") {
+    Http2Session client(options, {}, base);
+    REQUIRE(client.ok());
+    ServerSession server;
+    Handshake(client, server.s, base);
+
+    client.OnCallsStarting(base);
+    StreamEvents events;
+    const int32_t sid = client.SubmitServerStreamRequest(GrpcRequestHeaders("/test.Svc/Stream"), "",
+                                                         events.Hooks());
+    REQUIRE(sid > 0);
+    PumpClientToServer(client, server.s);
+    CHECK(client.CheckKeepalive(AtSec(base, 30)) == KeepaliveAction::kNone);
+    REQUIRE(client.ResetStream(sid));
+    PumpClientToServer(client, server.s);
+    REQUIRE(client.active_streams() == 0);
+    CHECK(client.NextKeepaliveDeadline(AtSec(base, 30)) == std::nullopt);
+    CHECK(client.CheckKeepalive(AtSec(base, 600)) == KeepaliveAction::kNone);
+    CHECK_FALSE(client.ping_outstanding());
+  }
+}

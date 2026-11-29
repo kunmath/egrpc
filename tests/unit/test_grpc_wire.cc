@@ -22,6 +22,7 @@ using egrpc::internal::Base64Encode;
 using egrpc::internal::EncodeGrpcTimeout;
 using egrpc::internal::GrpcMessageScanner;
 using egrpc::internal::HttpStatusToGrpcCode;
+using egrpc::internal::IsValidBinHeaderValue;
 using egrpc::internal::ParseGrpcStatus;
 using egrpc::internal::PercentDecode;
 using egrpc::internal::StatusCode;
@@ -476,6 +477,70 @@ TEST_SUITE("grpc_wire") {
     CHECK(out == "ABCAB");
     REQUIRE(Base64Decode("QUJDQUI=", &out));
     CHECK(out == "ABCAB");
+  }
+
+  TEST_CASE("Base64Decode: rejects nonzero leftover bits in a partial final quantum") {
+    std::string out;
+    // 2 chars carry 12 bits for 1 byte: the low 4 bits must be zero.
+    CHECK_FALSE(Base64Decode("AB", &out));
+    CHECK_FALSE(Base64Decode("AB==", &out));
+    CHECK_FALSE(Base64Decode("Zh", &out));  // "Zg" is canonical for "f"
+    CHECK_FALSE(Base64Decode("QUJDAP", &out));
+    // 3 chars carry 18 bits for 2 bytes: the low 2 bits must be zero.
+    CHECK_FALSE(Base64Decode("AAB", &out));
+    CHECK_FALSE(Base64Decode("AAB=", &out));
+    CHECK_FALSE(Base64Decode("Zm9", &out));  // "Zm8" is canonical for "fo"
+    CHECK_FALSE(Base64Decode("QUJDQUJ", &out));
+
+    REQUIRE(Base64Decode("AA", &out));
+    CHECK(out == std::string(1, '\0'));
+    REQUIRE(Base64Decode("AQ", &out));  // 0x01 -> low bits zero
+    CHECK(out == "\x01");
+    REQUIRE(Base64Decode("AAE", &out));
+    CHECK(out == std::string("\x00\x01", 2));
+    REQUIRE(Base64Decode("AAE=", &out));
+    CHECK(out == std::string("\x00\x01", 2));
+    REQUIRE(Base64Decode("Zg", &out));
+    CHECK(out == "f");
+    // Every Base64Encode output stays decodable (canonical by construction).
+    for (int n = 0; n < 8; ++n) {
+      CAPTURE(n);
+      const std::string bin(static_cast<size_t>(n), '\xff');
+      REQUIRE(Base64Decode(Base64Encode(bin), &out));
+      CHECK(out == bin);
+    }
+  }
+
+  // --- IsValidBinHeaderValue --------------------------------------------------
+
+  TEST_CASE("IsValidBinHeaderValue: canonical single and comma-joined values") {
+    CHECK(IsValidBinHeaderValue(""));
+    CHECK(IsValidBinHeaderValue("AAE"));
+    CHECK(IsValidBinHeaderValue("AAE="));
+    CHECK(IsValidBinHeaderValue("Zm9vYmFy"));
+    CHECK(IsValidBinHeaderValue("AAE,AAI="));
+    // Optional space/tab around each element.
+    CHECK(IsValidBinHeaderValue("AAE, AAI=,\tAAM"));
+    CHECK(IsValidBinHeaderValue(" AAE ,  AAI= "));
+    CHECK(IsValidBinHeaderValue("AAE,\t\tAAM\t"));
+  }
+
+  TEST_CASE("IsValidBinHeaderValue: any malformed element rejects the whole value") {
+    // Bad alphabet.
+    CHECK_FALSE(IsValidBinHeaderValue("!!"));
+    CHECK_FALSE(IsValidBinHeaderValue("AAE,!!"));
+    CHECK_FALSE(IsValidBinHeaderValue("AA-E"));
+    CHECK_FALSE(IsValidBinHeaderValue("AA E"));  // inner space is not trimmed
+    // Bad padding / impossible length.
+    CHECK_FALSE(IsValidBinHeaderValue("AAE=="));
+    CHECK_FALSE(IsValidBinHeaderValue("A"));
+    CHECK_FALSE(IsValidBinHeaderValue("AAE, A"));
+    CHECK_FALSE(IsValidBinHeaderValue("AA=,AAE"));
+    // Nonzero unused trailing bits.
+    CHECK_FALSE(IsValidBinHeaderValue("AB"));
+    CHECK_FALSE(IsValidBinHeaderValue("AAE,AB"));
+    CHECK_FALSE(IsValidBinHeaderValue("AB, AAE"));
+    CHECK_FALSE(IsValidBinHeaderValue("AAE, AAI=, AAB"));
   }
 
   // --- ParseGrpcStatus --------------------------------------------------------

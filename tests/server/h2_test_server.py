@@ -114,7 +114,13 @@ auto-ack PINGs.
       ".../RstNoErrorAfterHeaders": 200 headers, then RST_STREAM(NO_ERROR)
         with no trailers;
       ".../OkNoMessage": 200 headers + trailers grpc-status: 0, no DATA;
-      ".../OkTwoMessages": 200 headers + two Features + grpc-status: 0.
+      ".../OkTwoMessages": 200 headers + two Features + grpc-status: 0;
+      ".../BadBinInitial": 200 headers carrying "x-init-bin: AAE,!!" (one
+        element not base64) + one Feature + grpc-status: 0;
+      ".../BadBinTrailers": 200 headers + one Feature + trailers
+        grpc-status: 0 + "x-trace-bin: AB" (nonzero unused base64 bits);
+      ".../GoodBin": 200 headers carrying "x-init-bin: AAE" + one Feature
+        + trailers grpc-status: 0 + "x-multi-bin: AAE, AAI=".
   - "early_status_no_read": the listen socket uses a 64 KiB SO_RCVBUF and
     the SETTINGS advertise INITIAL_WINDOW_SIZE = 16 MiB plus a +16 MiB
     connection WINDOW_UPDATE. On the first request HEADERS the server stops
@@ -127,6 +133,10 @@ auto-ack PINGs.
     sees READY and the GOAWAY in one read, before any stream is opened),
     then input is discarded until the client closes (1 s cap). A server
     that is "up" but never serves anything.
+  - "goaway_idle_then_ok": connection 1 sends its SETTINGS, stays healthy
+    (auto-acks PINGs, never sees a stream) for hold_ms, then sends a raw
+    GOAWAY(NO_ERROR, last_stream_id=0) and discards input until the client
+    closes (2 s grace). Connections 2+ get OK service.
 
 Per-connection records (``connections`` / ``wait_for_connections``) carry:
 index, accepted, tls_done, settings_sent, remote_settings, closed (monotonic
@@ -169,6 +179,7 @@ _MULTI_CONN_MODES = (
     "edge_cases",
     "early_status_no_read",
     "settings_then_goaway",
+    "goaway_idle_then_ok",
 )
 
 # "early_status_no_read": advertised windows, stall before the early status,
@@ -916,6 +927,8 @@ class H2TestServer:
             return "settings_then_goaway"
         if index > 1:
             return "ok"
+        if mode == "goaway_idle_then_ok":
+            return "goaway_after_hold"
         return {
             "drop_first_then_ok": "drop_on_request",
             "blackhole_after_first_rpc": "ok_then_blackhole",
@@ -1031,6 +1044,7 @@ class H2TestServer:
             self._set_conn(cs, "goaway_sent", time.monotonic())
 
         close_at = settings_sent + self._hold_s if behavior == "flap" else None
+        goaway_at = settings_sent + self._hold_s if behavior == "goaway_after_hold" else None
         # phase: "h2" (normal framing), "silent_read" (never write; parse raw
         # frames only to record PINGs), "discard" (read and drop until EOF or
         # discard_deadline), "dead" (no reads, no writes), "no_read" (run
@@ -1069,6 +1083,12 @@ class H2TestServer:
                 continue
             if phase == "discard" and now >= discard_deadline:
                 return
+            if goaway_at is not None and now >= goaway_at:
+                goaway_at = None
+                send_raw_goaway(0, 0)
+                phase = "discard"
+                discard_deadline = now + _GOAWAY_GRACE_S
+                continue
 
             if timers:
                 due = [t for t in timers if t[0] <= now]
@@ -1081,6 +1101,8 @@ class H2TestServer:
             wake = [0.05]
             if close_at is not None:
                 wake.append(close_at - now)
+            if goaway_at is not None:
+                wake.append(goaway_at - now)
             if timers:
                 wake.append(min(t[0] for t in timers) - now)
             conn.settimeout(max(0.005, min(wake)))
@@ -1272,6 +1294,24 @@ class H2TestServer:
                             h2conn.send_headers(sid, ok_headers)
                             h2conn.send_data(sid, feature + feature)
                             h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/BadBinInitial"):
+                            h2conn.send_headers(sid, ok_headers + [("x-init-bin", "AAE,!!")])
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/BadBinTrailers"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(
+                                sid, [("grpc-status", "0"), ("x-trace-bin", "AB")],
+                                end_stream=True,
+                            )
+                        elif path.endswith("/GoodBin"):
+                            h2conn.send_headers(sid, ok_headers + [("x-init-bin", "AAE")])
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(
+                                sid, [("grpc-status", "0"), ("x-multi-bin", "AAE, AAI=")],
+                                end_stream=True,
+                            )
                         else:
                             self._send_ok(h2conn, sid, idx)
                     except h2.exceptions.H2Error:

@@ -55,6 +55,10 @@ struct ChannelConfig {
   std::chrono::milliseconds goaway_drain_timeout{5000};
   // Total budget for channel shutdown.
   std::chrono::milliseconds shutdown_timeout{5000};
+  // Close the connection (GOAWAY) after this long with no calls; the channel
+  // goes IDLE and reconnects on the next call (upstream
+  // GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS). 0 disables.
+  std::chrono::milliseconds client_idle_timeout{30 * 60 * 1000};
 
   // --- Message & queue bounds (§4.3, §5.4) ---------------------------------
   size_t max_receive_message_size = 4 * 1024 * 1024;

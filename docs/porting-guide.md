@@ -158,6 +158,14 @@ but `CreateChannel` returns a lame channel whose calls fail with
 `[ipv6]:port` (default port 443); other schemes yield an `INVALID_ARGUMENT`
 lame channel.
 
+Certificate hostname verification follows upstream's `tsi` rules: the name
+is matched against the certificate's subjectAltName entries, and the subject
+CN is consulted **only when the certificate has no subjectAltName extension
+at all** (a certificate with SANs but no matching DNS SAN is rejected even if
+its CN matches). Wildcards must be a whole left-most label (`*.example.com`);
+partial wildcards such as `f*.example.com` never match. IP-literal targets
+are matched against IP SANs.
+
 **mTLS with an in-memory identity** works as upstream: set both
 `pem_private_key` (unencrypted PEM key) and `pem_cert_chain` (PEM leaf
 certificate followed by any intermediates) in `grpc::SslCredentialsOptions`.
@@ -182,16 +190,20 @@ auto channel = grpc::CreateChannel("api.example.com:443", grpc::SslCredentials(s
   `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG` is set.
 - `ChannelArguments::SetSslTargetNameOverride(name)`
   (`GRPC_SSL_TARGET_NAME_OVERRIDE_ARG`) uses `name` instead of the target host
-  for SNI and for certificate hostname verification. It wins over
-  `GRPC_ARG_DEFAULT_AUTHORITY` for TLS, and also becomes the default
-  `:authority` when `GRPC_ARG_DEFAULT_AUTHORITY` is not set. Upstream
-  documents it as a testing knob; prefer certificates that match the real
-  host name.
+  for SNI and for certificate hostname verification. Any `:port` suffix and
+  IPv6 brackets are stripped for TLS (`"foo.test:8443"` verifies
+  `foo.test`). It wins over `GRPC_ARG_DEFAULT_AUTHORITY` for TLS, and also
+  becomes the default `:authority`, verbatim, when
+  `GRPC_ARG_DEFAULT_AUTHORITY` is not set. An empty override is ignored
+  (treated as unset). Upstream documents it as a testing knob; prefer
+  certificates that match the real host name.
 - `grpc::ClientContext::set_authority(authority)` overrides `:authority` for
   a single call (unary or server-streaming). As upstream, its host must be
   covered by the server certificate the connection verified (or equal the
-  channel's TLS name); otherwise the call fails with `UNAUTHENTICATED`
-  without being sent.
+  channel's TLS name, or — when an SSL target name override is configured —
+  the channel's original target host, upstream's `SslCheckCallHost`
+  exception); otherwise the call fails with `UNAUTHENTICATED` without being
+  sent.
 
 Authority and name-override values containing ASCII control characters yield
 an `INVALID_ARGUMENT` lame channel.
@@ -207,9 +219,20 @@ an `INVALID_ARGUMENT` lame channel.
   `try_to_connect = true` an IDLE channel starts connecting; the returned
   value is still the state before that.
 - `WaitForStateChange(last_observed, deadline)` blocks until the state differs
-  from `last_observed` (`true`) or `deadline` passes (`false`).
+  from `last_observed` (`true`) or `deadline` passes (`false`). As upstream,
+  watching a channel that is already `SHUTDOWN` fails at once (`false`)
+  instead of waiting out the deadline.
 - `WaitForConnected(deadline)` loops `GetState(true)` /
-  `WaitForStateChange` until READY (`true`) or the deadline (`false`).
+  `WaitForStateChange` until READY (`true`) or the deadline (`false`); on a
+  shut-down channel it returns `false` promptly.
+- `grpc::experimental::ChannelResetConnectionBackoff(channel)` (declared in
+  `<grpcpp/channel.h>`, as upstream) resets the reconnect backoff; if a
+  reconnect is waiting out a backoff delay in TRANSIENT_FAILURE, it starts
+  now. A no-op on lame channels.
+- `GetLoadBalancingPolicyName()` always returns `"pick_first"` and
+  `GetServiceConfigJSON()` always returns `""`: egrpc has a single
+  connection per channel and no service configs (upstream returns `""` before
+  the first resolution and `"{}"` after it when there is no service config).
 
 Deadlines must be `std::chrono` time points: `std::chrono::system_clock` (as
 upstream and `ClientContext::set_deadline`) or any other chrono clock such as
@@ -258,6 +281,9 @@ Unary calls and server-streaming `grpc::ClientReader` are fully supported.
   `grpc-timeout`, pseudo-headers, …) are silently dropped instead.
 - `grpc-status` values outside 0–16 are passed through unchanged as the
   status code (as upstream), not collapsed to `UNKNOWN`.
+- A received `-bin` header or trailer whose value is not valid base64 (any
+  comma-separated element, padded or unpadded) fails the call with
+  `INTERNAL`, as upstream.
 
 ### No compression
 
@@ -278,11 +304,12 @@ other key is accepted and silently ignored:
 | `GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS` | `initial_reconnect_backoff` | values `> 0` |
 | `GRPC_ARG_MIN_RECONNECT_BACKOFF_MS` | `connect_timeout` | upstream's `MIN_CONNECT_TIMEOUT`, unified with `connect_timeout` (§5.3) |
 | `GRPC_ARG_MAX_RECONNECT_BACKOFF_MS` | `max_reconnect_backoff` | values `> 0` |
-| `GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH` (`SetMaxReceiveMessageSize`) | `max_receive_message_size` | upstream's `-1` (unlimited) is ignored; the 4 MiB bound stays |
-| `GRPC_ARG_MAX_SEND_MESSAGE_LENGTH` (`SetMaxSendMessageSize`) | `max_send_message_size` | values `> 0` |
-| `GRPC_ARG_PRIMARY_USER_AGENT` (`SetUserAgentPrefix`) | `user_agent_prefix` | string without ASCII control characters |
+| `GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH` (`SetMaxReceiveMessageSize`) | `max_receive_message_size` | values `>= 0`; upstream's `-1` (unlimited) is ignored, the 4 MiB bound stays |
+| `GRPC_ARG_MAX_SEND_MESSAGE_LENGTH` (`SetMaxSendMessageSize`) | `max_send_message_size` | values `>= 0` (`0` allows only empty messages); upstream's `-1` (unlimited) is the default |
+| `GRPC_ARG_PRIMARY_USER_AGENT_STRING` (`SetUserAgentPrefix`) | `user_agent_prefix` | string without ASCII control characters; `GRPC_ARG_PRIMARY_USER_AGENT` is an egrpc alias for the same key |
+| `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS` | `client_idle_timeout` | default 30 min; `INT_MAX` (upstream's "infinite") or `<= 0` disables |
 | `GRPC_ARG_DEFAULT_AUTHORITY` | default `:authority` | string; see [Authority and TLS server name](#authority-and-tls-server-name) |
-| `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG` (`SetSslTargetNameOverride`) | TLS SNI + hostname verification name (+ default `:authority`) | string |
+| `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG` (`SetSslTargetNameOverride`) | TLS SNI + hostname verification name (+ default `:authority`) | string; `:port` / `[]` stripped for TLS; empty is ignored |
 
 Load-balancing, service-config, proxy, compression, retry and other upstream
 keys have no effect.
@@ -337,16 +364,28 @@ without blocking on the network.
   `UNAVAILABLE` failures may have executed server-side, so only retry
   non-idempotent unary calls if your application tolerates duplicates.
 - When a READY connection is lost (GOAWAY, keepalive timeout, socket error,
-  peer close), the channel goes to **IDLE**, not TRANSIENT_FAILURE (gRFC A62,
-  as upstream), and calls started meanwhile queue rather than fail. It
-  reconnects **immediately** if the lost connection carried at least one
-  stream or had stayed READY for at least `ready_stability_threshold`
-  (60 s). Otherwise (a connection that came up and died idle, e.g. a
-  crash-looping server) the reconnect waits for the backoff delay while the
-  channel stays IDLE. Upstream has no such anti-flap delay.
-- Only a failed connection *attempt* puts the channel into
-  TRANSIENT_FAILURE (with backoff). There, fail-fast calls fail with
-  `UNAVAILABLE` and wait-for-ready calls keep waiting.
+  peer close) after it carried at least one stream or stayed READY for at
+  least `ready_stability_threshold` (60 s), the channel goes to **IDLE**, not
+  TRANSIENT_FAILURE (gRFC A62, as upstream), calls started meanwhile queue
+  rather than fail, and it reconnects **immediately** if calls are queued.
+- A READY connection lost before carrying any stream and before
+  `ready_stability_threshold` (a connection that came up and died idle, e.g.
+  a crash-looping server sending SETTINGS then GOAWAY) counts as a **failed
+  connection attempt**: TRANSIENT_FAILURE plus backoff, exactly as if the
+  connect had failed. Upstream has no such anti-flap rule.
+- A failed connection attempt puts the channel into TRANSIENT_FAILURE, and
+  it is **sticky** (gRFC A62): the channel keeps reporting
+  TRANSIENT_FAILURE through the following backoff-paced attempts until one
+  reaches READY — `GetState()` never shows CONNECTING in between. During
+  that whole period fail-fast calls fail immediately with `UNAVAILABLE` and
+  wait-for-ready calls queue.
+- **Client idle timeout**: after `client_idle_timeout` (default **30 min**,
+  `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`) with no calls on the channel, the
+  connection is closed with GOAWAY and the channel goes IDLE; the next call
+  reconnects without backoff. `0` disables it (and `CellularProfile()`
+  disables it, since its idle pings exist to keep the connection up). Unlike
+  upstream, the timer only runs while READY: a channel retrying in
+  TRANSIENT_FAILURE keeps retrying instead of dropping back to IDLE.
 
 ### Connection attempts and multiple addresses
 
@@ -386,6 +425,9 @@ if (!config.Validate(&error)) { /* report error */ }
 std::shared_ptr<grpc::Channel> channel = egrpc::CreateChannel("api.example.com:443", config);
 auto stub = routeguide::RouteGuide::NewStub(channel);
 ```
+
+`client_idle_timeout` (default 30 min, `0` disables) is the native
+counterpart of `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`.
 
 `CellularProfile()` sets `keepalive_time = 60 s`, `keepalive_timeout = 20 s`,
 `keepalive_permit_without_calls = true` (unlike the plain defaults, it pings

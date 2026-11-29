@@ -92,6 +92,34 @@ def multi_san_certs(tmp_path_factory):
     return Certs(cert=cert, key=key)
 
 
+def _self_signed(tmp_path_factory, label, subj, san=None):
+    d = tmp_path_factory.mktemp(label)
+    cert, key = str(d / "cert.pem"), str(d / "key.pem")
+    extra = ["-addext", "subjectAltName=" + san] if san else []
+    _openssl("req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert,
+             "-days", "2", "-nodes", "-subj", subj, *extra)
+    return Certs(cert=cert, key=key)
+
+
+@pytest.fixture(scope="module")
+def san_ip_only_certs(tmp_path_factory):
+    """CN=localhost, but the only SAN is IP:127.0.0.1."""
+    return _self_signed(tmp_path_factory, "sanip", "/CN=localhost", "IP:127.0.0.1")
+
+
+@pytest.fixture(scope="module")
+def cn_only_certs(tmp_path_factory):
+    """CN=localhost and no subjectAltName extension at all."""
+    return _self_signed(tmp_path_factory, "cnonly", "/CN=localhost")
+
+
+@pytest.fixture(scope="module")
+def partial_wildcard_certs(tmp_path_factory):
+    """SANs: DNS:f*.test.example (partial wildcard) and IP:127.0.0.1."""
+    return _self_signed(tmp_path_factory, "pwild", "/CN=partial-wildcard",
+                        "DNS:f*.test.example,IP:127.0.0.1")
+
+
 @pytest.fixture(scope="module")
 def mtls_certs(tmp_path_factory):
     """A CA, a server cert (localhost / 127.0.0.1) and a client cert it signed."""
@@ -253,3 +281,136 @@ def test_call_authority_with_control_chars_fails_locally(shim_tls_bin, multi_san
             assert code == _INTERNAL, (authority, msg)
             assert "control characters" in message, msg
             assert "local=1" in msg, msg
+
+
+# --- Certificate name matching (upstream tsi_ssl_peer_matches_name) ----------
+
+
+def test_cn_ignored_when_cert_has_san(shim_tls_bin, san_ip_only_certs):
+    """CN=localhost with only SAN IP:127.0.0.1: the CN is not consulted when
+    any SAN is present, so "localhost" fails the handshake (hostname
+    mismatch) and is not an acceptable per-call authority on the IP-target
+    connection either. The IP SAN itself works."""
+    c = san_ip_only_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, "localhost:{}".format(srv.port), "--ca", c.cert)
+        assert code == _UNAVAILABLE, msg
+        assert "certificate verification failed: hostname mismatch" in message, msg
+
+        target = "127.0.0.1:{}".format(srv.port)
+        code, _, out, msg = _run_shim(shim_tls_bin, target, "--ca", c.cert)
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, "--call-authority", "localhost")
+        assert code == _UNAUTHENTICATED, msg
+        assert 'call host "localhost" does not match SSL server name' in message, msg
+        assert "local=1" in msg, msg
+
+
+def test_cn_used_when_cert_has_no_san(shim_tls_bin, cn_only_certs):
+    """A certificate without any subjectAltName still verifies by its CN."""
+    c = cn_only_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, "localhost:{}".format(srv.port), "--ca", c.cert)
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+
+def test_partial_wildcard_san_never_matches(shim_tls_bin, partial_wildcard_certs):
+    """SAN DNS:f*.test.example must not cover foo.test.example (no partial
+    wildcards), neither as the TLS name nor as a per-call authority."""
+    c = partial_wildcard_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert,
+            "--ssl-target-name-override", "foo.test.example")
+        assert code == _UNAVAILABLE, msg
+        assert "certificate verification failed" in message, msg
+
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, "--call-authority", "foo.test.example")
+        assert code == _UNAUTHENTICATED, msg
+        assert 'call host "foo.test.example" does not match SSL server name' in message, msg
+
+
+def _check_call_authorities(shim_tls_bin, c, target, channel_args, ok, denied):
+    for authority in ok:
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, *channel_args, "--call-authority", authority)
+        assert code == _OK, (authority, msg)
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+    for authority, host in denied:
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, *channel_args, "--call-authority", authority)
+        assert code == _UNAUTHENTICATED, (authority, msg)
+        assert 'call host "{}" does not match SSL server name'.format(host) in message, msg
+        assert "local=1" in msg, msg
+
+
+def test_call_authority_may_be_original_target_with_name_override(
+    shim_tls_bin, dns_name_certs
+):
+    """Upstream SslCheckCallHost: with an SSL target name override, a per-call
+    :authority equal (raw, port included) to the security connector's target
+    name -- the channel target host, without port -- is admitted even though
+    the cert (SAN foo.test.example only) does not cover it. Anything else
+    must be covered by the cert."""
+    c = dns_name_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        _check_call_authorities(
+            shim_tls_bin, c, target,
+            ["--ssl-target-name-override", "foo.test.example"],
+            ok=("127.0.0.1", "foo.test.example", "foo.test.example:443"),
+            denied=((target, "127.0.0.1"),
+                    ("localhost:{}".format(srv.port), "localhost"),
+                    ("bar.test.example", "bar.test.example")),
+        )
+
+
+def test_call_authority_target_name_is_default_authority_host_with_override(
+    shim_tls_bin, dns_name_certs
+):
+    """Override + GRPC_ARG_DEFAULT_AUTHORITY: the security connector's target
+    name is the default authority's host, so that host (not the channel
+    target host) is the admitted per-call :authority."""
+    c = dns_name_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        _check_call_authorities(
+            shim_tls_bin, c, target,
+            ["--ssl-target-name-override", "foo.test.example",
+             "--default-authority", "alias.test.example:{}".format(srv.port)],
+            ok=("alias.test.example", "foo.test.example"),
+            denied=(("alias.test.example:{}".format(srv.port), "alias.test.example"),
+                    ("127.0.0.1", "127.0.0.1"),
+                    (target, "127.0.0.1")),
+        )
+
+
+def test_call_authority_target_host_not_admitted_without_override(
+    shim_tls_bin, dns_name_certs
+):
+    """GRPC_ARG_DEFAULT_AUTHORITY alone (no override) makes its host the TLS
+    name, but grants no exception: the channel target host is admitted per
+    call only if the certificate covers it (it does not here)."""
+    c = dns_name_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        _check_call_authorities(
+            shim_tls_bin, c, target,
+            ["--default-authority", "foo.test.example:{}".format(srv.port)],
+            ok=("foo.test.example",),
+            denied=(("127.0.0.1", "127.0.0.1"), (target, "127.0.0.1")),
+        )
+
+        # Without the override the original target is just an uncovered
+        # host: the connection itself fails verification.
+        code, _, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, "--call-authority", target)
+        assert code == _UNAVAILABLE, msg

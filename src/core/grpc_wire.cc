@@ -266,7 +266,26 @@ bool Base64Decode(const std::string& in, std::string* out) {
       out->push_back(static_cast<char>((acc >> bits) & 0xff));
     }
   }
+  // The leftover bits of a partial final quantum must be zero ("AB" is
+  // not canonical base64; upstream rejects it).
+  if (bits > 0 && (acc & ((1u << bits) - 1)) != 0) return false;
   return true;
+}
+
+bool IsValidBinHeaderValue(const std::string& value) {
+  size_t start = 0;
+  std::string scratch;
+  for (;;) {
+    const size_t comma = value.find(',', start);
+    const size_t end = comma == std::string::npos ? value.size() : comma;
+    size_t b = start;
+    size_t e = end;
+    while (b < e && (value[b] == ' ' || value[b] == '\t')) ++b;
+    while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) --e;
+    if (!Base64Decode(value.substr(b, e - b), &scratch)) return false;
+    if (comma == std::string::npos) return true;
+    start = comma + 1;
+  }
 }
 
 }  // namespace internal

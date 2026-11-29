@@ -1,15 +1,16 @@
 // egrpc grpcpp shim — grpc::CreateChannel / CreateCustomChannel (design
 // §4.5). Maps credentials (root CAs, in-memory mTLS identity) onto TlsConfig
 // and the honored ChannelArguments (keepalive §5.2, reconnect backoff §5.3,
-// max message sizes, primary user-agent, default authority, SSL target name
-// override) onto ChannelOptions / TlsConfig; everything unsupported yields a lame
-// channel with a descriptive status instead of failing at call time with
-// less context.
+// max message sizes, client idle timeout, primary user-agent, default
+// authority, SSL target name override) onto ChannelOptions / TlsConfig;
+// everything unsupported yields a lame channel with a descriptive status
+// instead of failing at call time with less context.
 
 #include <grpcpp/create_channel.h>
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -106,8 +107,9 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
   tls.client_key_pem = ssl.pem_private_key;
 
   // Honored args (design §4.5): keepalive (§5.2), reconnect backoff (§5.3),
-  // max message sizes, primary user-agent, default authority, SSL target
-  // name override. Everything else is accepted and ignored.
+  // max message sizes, client idle timeout, primary user-agent, default
+  // authority, SSL target name override. Everything else is accepted and
+  // ignored.
   ChannelOptions& options = out->options;
   const auto& ints = args.egrpc_ints();
   auto int_arg = [&ints](const char* key) -> const int* {
@@ -144,22 +146,31 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
   if (const int* v = int_arg(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH); v && *v >= 0) {
     options.max_send_message_size = static_cast<size_t>(*v);
   }
+  // Upstream: INT_MAX means "infinite"; egrpc also treats <= 0 as disabled.
+  if (const int* v = int_arg(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS)) {
+    options.client_idle_timeout = (*v <= 0 || *v == std::numeric_limits<int>::max())
+                                      ? std::chrono::milliseconds(0)
+                                      : std::chrono::milliseconds(*v);
+  }
 
   const auto& strings = args.egrpc_strings();
   auto string_arg = [&strings](const char* key) -> const std::string* {
     auto it = strings.find(key);
     return it == strings.end() ? nullptr : &it->second;
   };
-  if (const std::string* v = string_arg(GRPC_ARG_PRIMARY_USER_AGENT)) {
+  if (const std::string* v = string_arg(GRPC_ARG_PRIMARY_USER_AGENT_STRING)) {
     if (HasControlChar(*v)) {
       return Status(StatusCode::INVALID_ARGUMENT,
-                    "invalid channel argument " GRPC_ARG_PRIMARY_USER_AGENT
+                    "invalid channel argument " GRPC_ARG_PRIMARY_USER_AGENT_STRING
                     ": user-agent prefix must not contain ASCII control characters");
     }
     options.user_agent_prefix = *v;
   }
   const std::string* authority = string_arg(GRPC_ARG_DEFAULT_AUTHORITY);
   const std::string* name_override = string_arg(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG);
+  // An empty override is treated as unset (the target / default-authority
+  // host stays the TLS name).
+  if (name_override != nullptr && name_override->empty()) name_override = nullptr;
   if (authority != nullptr && HasControlChar(*authority)) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "invalid channel argument " GRPC_ARG_DEFAULT_AUTHORITY
@@ -170,8 +181,14 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
                   "invalid channel argument " GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
                   ": name must not contain ASCII control characters");
   }
+  // An override that is only a port (":443") names no host: treat as unset.
+  if (name_override != nullptr && AuthorityHost(*name_override).empty()) name_override = nullptr;
   if (name_override != nullptr) {
-    tls.server_name_override = *name_override;
+    // SNI / certificate verification take a bare host name: drop any
+    // ":port" and IPv6 brackets.
+    tls.server_name_override = AuthorityHost(*name_override);
+    options.ssl_override_target_name =
+        (authority != nullptr && !authority->empty()) ? AuthorityHost(*authority) : out->host;
   } else if (authority != nullptr && !authority->empty()) {
     // Upstream builds the security connector from the default authority, so
     // it is also the SNI / certificate name unless an override is given.

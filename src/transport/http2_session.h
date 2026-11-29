@@ -12,9 +12,8 @@
 //
 // Keepalive semantics (design §5.2): after keepalive_time with no reads,
 // submit a PING; if no PING ack — or any read — within keepalive_timeout,
-// declare the connection dead (the owner then tears down the transport and
-// enters backoff). permit_without_calls defaults to true deliberately
-// (NAT-mapping use case; deviates from upstream, documented).
+// declare the connection dead (the owner then tears down the transport).
+// permit_without_calls defaults to false, like upstream clients.
 //
 // GOAWAY (design §4.2): recorded and surfaced via hook; the session marks
 // itself draining. ENHANCE_YOUR_CALM + "too_many_pings" is flagged so M6 can

@@ -1,7 +1,8 @@
 // egrpc — unit tests for the M6 shim wiring (design §4.4, §4.5, §5.2, §5.3):
 // grpc::ClientContext wait_for_ready / egrpc_status_is_local accessors and the
-// grpc::ChannelArguments keepalive + reconnect-backoff keys that
-// CreateCustomChannel honors. Suite "shim_args".
+// grpc::ChannelArguments keys that CreateCustomChannel honors (keepalive,
+// reconnect backoff, message sizes, primary user-agent, client idle timeout,
+// default authority, SSL target name override). Suite "shim_args".
 //
 // Also covers Fix #3 (design §4.6 prerequisite, §5.7): a ClientContext that
 // was TryCancel()ed before the call is issued fails with CANCELLED and
@@ -10,6 +11,7 @@
 // network is needed: the channel stays IDLE and never resolves/connects).
 
 #include <atomic>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -421,6 +423,156 @@ TEST_SUITE("shim_args") {
       args.SetSslTargetNameOverride("bad\nname");
       egrpc::internal::ShimChannelSetup setup;
       CHECK(Setup(args, &setup).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+  }
+
+  TEST_CASE("CreateCustomChannel setup: empty SSL target name override is ignored") {
+    {
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.tls.server_name_override.empty());
+      CHECK(setup.options.default_authority.empty());
+    }
+    {
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("");
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      // The default authority's host stays the TLS name.
+      CHECK(setup.tls.server_name_override == "api.example");
+      CHECK(setup.options.default_authority == "api.example:8443");
+    }
+  }
+
+  TEST_CASE("CreateCustomChannel setup: port-only SSL target name override is ignored") {
+    for (const char* port_only : {":443", ":8443"}) {
+      CAPTURE(port_only);
+      {
+        grpc::ChannelArguments args;
+        args.SetSslTargetNameOverride(port_only);
+        egrpc::internal::ShimChannelSetup setup;
+        REQUIRE(Setup(args, &setup).ok());
+        CHECK(setup.tls.server_name_override.empty());
+        CHECK(setup.options.default_authority.empty());
+        CHECK(setup.options.ssl_override_target_name.empty());
+      }
+      {
+        grpc::ChannelArguments args;
+        args.SetSslTargetNameOverride(port_only);
+        args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+        egrpc::internal::ShimChannelSetup setup;
+        REQUIRE(Setup(args, &setup).ok());
+        // As if unset: the default authority's host stays the TLS name.
+        CHECK(setup.tls.server_name_override == "api.example");
+        CHECK(setup.options.default_authority == "api.example:8443");
+        CHECK(setup.options.ssl_override_target_name.empty());
+      }
+    }
+  }
+
+  TEST_CASE("CreateCustomChannel setup: original target name admitted per call under override") {
+    {
+      // Override only: the channel target host (no port).
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("foo.test.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.ssl_override_target_name == "127.0.0.1");
+    }
+    {
+      // Override + default authority: the default authority's host.
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride("foo.test.example");
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.ssl_override_target_name == "api.example");
+    }
+    {
+      // No override: no exception, even with a default authority.
+      grpc::ChannelArguments args;
+      args.SetString(GRPC_ARG_DEFAULT_AUTHORITY, "api.example:8443");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.ssl_override_target_name.empty());
+    }
+    {
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(grpc::ChannelArguments(), &setup).ok());
+      CHECK(setup.options.ssl_override_target_name.empty());
+    }
+  }
+
+  TEST_CASE("CreateCustomChannel setup: SSL target name override drops :port and brackets") {
+    const struct {
+      const char* override_name;
+      const char* tls_name;
+    } cases[] = {
+        {"foo.test.example:8443", "foo.test.example"},
+        {"[::1]:443", "::1"},
+        {"[::1]", "::1"},
+        {"foo.test.example", "foo.test.example"},
+    };
+    for (const auto& c : cases) {
+      CAPTURE(c.override_name);
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride(c.override_name);
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.tls.server_name_override == c.tls_name);
+      // Upstream: the override is the default :authority verbatim.
+      CHECK(setup.options.default_authority == c.override_name);
+    }
+  }
+
+  TEST_CASE("ChannelArguments: primary user-agent and client idle timeout use upstream names") {
+    CHECK(std::string(GRPC_ARG_PRIMARY_USER_AGENT_STRING) == "grpc.primary_user_agent");
+    CHECK(std::string(GRPC_ARG_PRIMARY_USER_AGENT) == GRPC_ARG_PRIMARY_USER_AGENT_STRING);
+    CHECK(std::string(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS) == "grpc.client_idle_timeout_ms");
+    grpc::ChannelArguments args;
+    args.SetUserAgentPrefix("my-app/1.0");
+    REQUIRE(args.egrpc_strings().count(GRPC_ARG_PRIMARY_USER_AGENT_STRING) == 1u);
+    CHECK(args.egrpc_strings().at(GRPC_ARG_PRIMARY_USER_AGENT_STRING) == "my-app/1.0");
+  }
+
+  TEST_CASE("CreateCustomChannel setup: user-agent set via the raw upstream key") {
+    grpc::ChannelArguments args;
+    args.SetString(GRPC_ARG_PRIMARY_USER_AGENT_STRING, "raw-key/2.0");
+    egrpc::internal::ShimChannelSetup setup;
+    REQUIRE(Setup(args, &setup).ok());
+    CHECK(setup.options.user_agent_prefix == "raw-key/2.0");
+  }
+
+  TEST_CASE("CreateCustomChannel setup: GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS") {
+    using std::chrono::milliseconds;
+    {
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(grpc::ChannelArguments(), &setup).ok());
+      CHECK(setup.options.client_idle_timeout == milliseconds(30 * 60 * 1000));
+    }
+    const struct {
+      int value;
+      milliseconds want;
+    } cases[] = {
+        {1, milliseconds(1)},
+        {5000, milliseconds(5000)},
+        {std::numeric_limits<int>::max() - 1, milliseconds(std::numeric_limits<int>::max() - 1)},
+        // INT_MAX is upstream's "infinite"; <= 0 also disables.
+        {std::numeric_limits<int>::max(), milliseconds(0)},
+        {0, milliseconds(0)},
+        {-1, milliseconds(0)},
+        {std::numeric_limits<int>::min(), milliseconds(0)},
+    };
+    for (const auto& c : cases) {
+      CAPTURE(c.value);
+      grpc::ChannelArguments args;
+      args.SetInt(GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS, c.value);
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.client_idle_timeout == c.want);
     }
   }
 }  // TEST_SUITE("shim_args")

@@ -19,20 +19,32 @@ class ChannelImpl;
 namespace grpc {
 
 class ClientContext;
+class Channel;
 namespace internal {
 class ClientStreamRaw;
 class RpcMethod;
 }  // namespace internal
 
+namespace experimental {
+// Upstream: resets the channel's reconnect backoff so that a pending
+// reconnect attempt starts now. A no-op on a lame channel.
+void ChannelResetConnectionBackoff(Channel* channel);
+}  // namespace experimental
+
 class Channel final : public ChannelInterface {
  public:
   ~Channel() override;
+
+  // Upstream introspection. egrpc has no LB policies or service configs: the
+  // policy is always "pick_first" and the service config JSON is empty.
+  std::string GetLoadBalancingPolicyName() const;
+  std::string GetServiceConfigJSON() const;
 
   // Upstream connectivity API (design §4.4 FSM mapped 1:1 onto
   // grpc_connectivity_state). A lame channel (invalid target, unsupported
   // credentials, ...) reports GRPC_CHANNEL_TRANSIENT_FAILURE forever and its
   // WaitForStateChange() simply waits out the deadline, exactly like
-  // upstream's lame channels.
+  // upstream's lame channels. Watching a SHUTDOWN channel fails at once.
   grpc_connectivity_state GetState(bool try_to_connect) override;
 
   // --- egrpc shim internal, not upstream API -------------------------------
@@ -56,6 +68,8 @@ class Channel final : public ChannelInterface {
   static std::shared_ptr<Channel> Lame(Status lame_status);
 
  private:
+  friend void experimental::ChannelResetConnectionBackoff(Channel* channel);
+
   Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status);
 
   bool WaitForStateChangeImpl(grpc_connectivity_state last_observed,

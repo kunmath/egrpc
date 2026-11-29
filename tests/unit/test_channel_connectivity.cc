@@ -1,7 +1,10 @@
 // egrpc — unit tests for the grpc::Channel connectivity API
-// (GetState / WaitForStateChange / WaitForConnected), per-call
-// ClientContext::set_authority, and received `-bin` metadata splitting
-// (comma-joined values decoded element by element). Runs the real shim +
+// (GetState / WaitForStateChange / WaitForConnected, incl. the immediate
+// failure of a watch on a SHUTDOWN channel), the upstream extras
+// (experimental::ChannelResetConnectionBackoff, GetLoadBalancingPolicyName,
+// GetServiceConfigJSON), per-call ClientContext::set_authority, and received
+// `-bin` metadata splitting (comma-joined values decoded element by element;
+// malformed base64 fails the call with INTERNAL). Runs the real shim +
 // ChannelImpl against an in-process loopback TLS (ALPN h2) server built on
 // OpenSSL + an nghttp2 server session, which records each request's
 // :authority / :path and answers with configurable trailers. Suite
@@ -398,7 +401,6 @@ TEST_SUITE("channel_connectivity") {
     FakeGrpcServer server({
         {"x-multi-bin", "AAE, AAI=,\tAAM"},
         {"x-single-bin", "AAE="},
-        {"x-bad-bin", "AAE,!!"},
         {"x-text", "a, b"},
     });
     auto channel = MakeChannel("127.0.0.1", server.port());
@@ -412,9 +414,23 @@ TEST_SUITE("channel_connectivity") {
     CHECK(multi[1] == std::string("\x00\x02", 2));
     CHECK(multi[2] == std::string("\x00\x03", 2));
     CHECK(Values(md, "x-single-bin") == std::vector<std::string>{std::string("\x00\x01", 2)});
-    // Undecodable: kept raw as one entry; non-bin values are never split.
-    CHECK(Values(md, "x-bad-bin") == std::vector<std::string>{"AAE,!!"});
+    // Non-bin values are never split.
     CHECK(Values(md, "x-text") == std::vector<std::string>{"a, b"});
+  }
+
+  TEST_CASE("malformed base64 in received -bin metadata fails the call with INTERNAL") {
+    // Upstream rejects an illegal base64 -bin value as a stream error, even
+    // when only one comma-joined element is bad.
+    for (const char* bad : {"AAE,!!", "!!", "AAE=AAE="}) {
+      CAPTURE(bad);
+      FakeGrpcServer server({{"x-bad-bin", bad}});
+      auto channel = MakeChannel("127.0.0.1", server.port());
+      grpc::ClientContext ctx;
+      const grpc::Status s = Unary(channel.get(), &ctx);
+      CHECK(s.error_code() == grpc::StatusCode::INTERNAL);
+      CHECK(ctx.egrpc_status_is_local());
+      CHECK(Values(ctx.GetServerTrailingMetadata(), "x-bad-bin").empty());
+    }
   }
 
   TEST_CASE("out-of-range wire grpc-status surfaces unchanged through the shim") {
@@ -430,5 +446,65 @@ TEST_SUITE("channel_connectivity") {
       CHECK_FALSE(s.ok());
       CHECK_FALSE(ctx.egrpc_status_is_local());
     }
+  }
+
+  TEST_CASE("watching a SHUTDOWN channel fails at once; WaitForConnected returns false") {
+    auto owned = std::make_unique<ChannelImpl>("127.0.0.1", 1, TlsConfig{}, ChannelOptions{});
+    ChannelImpl* impl = owned.get();  // valid while `channel` lives
+    std::shared_ptr<grpc::Channel> channel = grpc::Channel::FromImpl(std::move(owned));
+    impl->Shutdown();
+    REQUIRE(channel->GetState(false) == GRPC_CHANNEL_SHUTDOWN);
+    CHECK(channel->GetState(true) == GRPC_CHANNEL_SHUTDOWN);
+
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_FALSE(channel->WaitForStateChange(GRPC_CHANNEL_SHUTDOWN, In(5000)));
+    CHECK_FALSE(channel->WaitForConnected(In(5000)));
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    // A different last_observed is still an immediate "changed".
+    CHECK(channel->WaitForStateChange(GRPC_CHANNEL_READY, In(5000)));
+  }
+
+  TEST_CASE("ChannelResetConnectionBackoff: no-op on lame and null channels") {
+    auto lame = grpc::Channel::Lame(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "lame"));
+    grpc::experimental::ChannelResetConnectionBackoff(lame.get());
+    grpc::experimental::ChannelResetConnectionBackoff(nullptr);
+    CHECK(lame->GetState(false) == GRPC_CHANNEL_TRANSIENT_FAILURE);
+  }
+
+  TEST_CASE("ChannelResetConnectionBackoff skips a pending reconnect backoff") {
+    // Port 1 on loopback refuses at once; a 60 s backoff would hold off the
+    // second attempt far past this test's timeout.
+    ChannelOptions options;
+    options.initial_reconnect_backoff = std::chrono::seconds(60);
+    options.max_reconnect_backoff = std::chrono::seconds(60);
+    options.reconnect_backoff_jitter = 0.0;
+    auto owned = std::make_unique<ChannelImpl>("127.0.0.1", 1, TlsConfig{}, options);
+    ChannelImpl* impl = owned.get();
+    std::shared_ptr<grpc::Channel> channel = grpc::Channel::FromImpl(std::move(owned));
+
+    channel->GetState(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (channel->GetState(false) != GRPC_CHANNEL_TRANSIENT_FAILURE &&
+           std::chrono::steady_clock::now() < deadline) {
+      channel->WaitForStateChange(channel->GetState(false), deadline);
+    }
+    REQUIRE(channel->GetState(false) == GRPC_CHANNEL_TRANSIENT_FAILURE);
+    REQUIRE(impl->connect_attempts() == 1u);
+
+    grpc::experimental::ChannelResetConnectionBackoff(channel.get());
+    while (impl->connect_attempts() < 2u && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(impl->connect_attempts() >= 2u);
+  }
+
+  TEST_CASE("GetLoadBalancingPolicyName / GetServiceConfigJSON") {
+    auto lame = grpc::Channel::Lame(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "lame"));
+    CHECK(lame->GetLoadBalancingPolicyName() == "pick_first");
+    CHECK(lame->GetServiceConfigJSON().empty());
+    auto live = MakeChannel("127.0.0.1", 1);
+    const grpc::Channel& const_live = *live;
+    CHECK(const_live.GetLoadBalancingPolicyName() == "pick_first");
+    CHECK(const_live.GetServiceConfigJSON().empty());
   }
 }

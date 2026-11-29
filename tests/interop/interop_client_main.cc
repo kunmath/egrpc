@@ -12,6 +12,7 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -258,6 +260,71 @@ std::string UnimplementedMethod(TestService::Stub& stub) {
                     StatusCode::UNIMPLEMENTED);
 }
 
+// One large_unary RPC (271828-byte request, 314159-byte COMPRESSABLE
+// response); returns its failure reason or "" and stores the latency.
+std::string TimedLargeUnary(TestService::Stub& stub, long long* latency_ms) {
+  const auto start = std::chrono::steady_clock::now();
+  std::string err = LargeUnary(stub);
+  *latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+  return err;
+}
+
+// Upstream rpc_soak, scaled down: kSoakIterations sequential large_unary RPCs
+// on the one shared channel with soak_max_failures = 0. An iteration fails
+// if its RPC fails or exceeds kSoakMaxLatencyMs (upstream's default is 1 s;
+// widened for sanitizer builds and slow CI hosts). Latencies are reported
+// like upstream's histogram summary.
+std::string RpcSoak(TestService::Stub& stub) {
+  constexpr int kSoakIterations = 10;
+  constexpr long long kSoakMaxLatencyMs = 5000;
+  std::vector<long long> latencies;
+  std::string first_err;
+  int failures = 0;
+  for (int i = 0; i < kSoakIterations; ++i) {
+    long long ms = 0;
+    std::string err = TimedLargeUnary(stub, &ms);
+    if (err.empty() && ms > kSoakMaxLatencyMs) {
+      err = "latency " + std::to_string(ms) + " ms > " + std::to_string(kSoakMaxLatencyMs) + " ms";
+    }
+    std::printf("SOAK rpc_soak iteration=%d latency_ms=%lld %s\n", i, ms,
+                err.empty() ? "ok" : err.c_str());
+    latencies.push_back(ms);
+    if (!err.empty()) {
+      ++failures;
+      if (first_err.empty()) first_err = "iteration " + std::to_string(i) + ": " + err;
+    }
+  }
+  std::sort(latencies.begin(), latencies.end());
+  std::printf("SOAK rpc_soak iterations=%d failures=%d p50_ms=%lld p90_ms=%lld max_ms=%lld\n",
+              kSoakIterations, failures, latencies[latencies.size() / 2],
+              latencies[latencies.size() * 9 / 10], latencies.back());
+  if (failures > 0) {
+    return std::to_string(failures) + "/" + std::to_string(kSoakIterations) +
+           " iterations failed; first: " + first_err;
+  }
+  return "";
+}
+
+// Upstream long_lived_channel, scaled down: large_unary repeatedly on the
+// same channel with an idle gap between iterations (upstream: 10 s apart
+// over a long period; here kIterations, kIntervalMs apart). Every iteration
+// must succeed.
+std::string LongLivedChannel(TestService::Stub& stub) {
+  constexpr int kIterations = 5;
+  constexpr int kIntervalMs = 200;
+  for (int i = 0; i < kIterations; ++i) {
+    if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(kIntervalMs));
+    long long ms = 0;
+    const std::string err = TimedLargeUnary(stub, &ms);
+    std::printf("SOAK long_lived_channel iteration=%d latency_ms=%lld %s\n", i, ms,
+                err.empty() ? "ok" : err.c_str());
+    if (!err.empty()) return "iteration " + std::to_string(i) + ": " + err;
+  }
+  return "";
+}
+
 // Upstream unimplemented_service: a whole service the server does not
 // register fails with UNIMPLEMENTED.
 std::string UnimplementedServiceCase(Stubs& stubs) {
@@ -313,6 +380,8 @@ const std::vector<std::pair<std::string, CaseFn>>& AllCases() {
       {"cancel_after_begin", OnTestService<CancelAfterBegin>},
       {"unimplemented_method", OnTestService<UnimplementedMethod>},
       {"unimplemented_service", UnimplementedServiceCase},
+      {"rpc_soak", OnTestService<RpcSoak>},
+      {"long_lived_channel", OnTestService<LongLivedChannel>},
   };
   return cases;
 }
@@ -325,7 +394,7 @@ int Usage(const std::string& why) {
                "CASE: empty_unary|large_unary|server_streaming|status_code_and_message|\n"
                "      special_status_message|custom_metadata|timeout_on_sleeping_server|\n"
                "      cancel_after_begin|unimplemented_method|unimplemented_service|\n"
-               "      excluded_stubs|all\n",
+               "      rpc_soak|long_lived_channel|excluded_stubs|all\n",
                why.c_str());
   return kExitUsage;
 }

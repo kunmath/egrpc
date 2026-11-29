@@ -61,6 +61,30 @@ BIO* NewPemBio(const std::string& pem) {
   return BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
 }
 
+bool HasSubjectAltName(X509* cert) {
+  auto* names =
+      static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
+  if (names == nullptr) return false;
+  // Upstream counts only DNS, URI, email, and IP SANs.
+  bool any = false;
+  for (int i = 0; i < sk_GENERAL_NAME_num(names) && !any; ++i) {
+    const int type = sk_GENERAL_NAME_value(names, i)->type;
+    any = type == GEN_DNS || type == GEN_URI || type == GEN_EMAIL || type == GEN_IPADD;
+  }
+  GENERAL_NAMES_free(names);
+  return any;
+}
+
+// Upstream tsi_ssl_peer_matches_name(): the subject CN is consulted only when
+// the certificate has no subjectAltName at all (OpenSSL alone would also use
+// it when SANs exist but none is a DNS name). Partial wildcards never match.
+bool CertMatchesName(X509* cert, const std::string& name) {
+  if (IsIpLiteral(name)) return X509_check_ip_asc(cert, name.c_str(), 0) == 1;
+  unsigned int flags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
+  if (HasSubjectAltName(cert)) flags |= X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
+  return X509_check_host(cert, name.data(), name.size(), flags, nullptr) == 1;
+}
+
 bool PemEndOfInput() {
   const unsigned long e = ERR_peek_last_error();  // NOLINT(runtime/int)
   return e == 0 || (ERR_GET_LIB(e) == ERR_LIB_PEM && ERR_GET_REASON(e) == PEM_R_NO_START_LINE);
@@ -383,6 +407,15 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
   ERR_clear_error();
   const int rc = SSL_connect(ssl_);
   if (rc == 1) {
+    if (verify_peer_ && !IsIpLiteral(tls_name_)) {
+      X509* cert = SSL_get_peer_certificate(ssl_);
+      const bool name_ok = cert != nullptr && CertMatchesName(cert, tls_name_);
+      X509_free(cert);
+      if (!name_ok) {
+        return HandleTlsFailure("TLS handshake with '" + host_ +
+                                "' failed: certificate verification failed: hostname mismatch");
+      }
+    }
     const unsigned char* proto = nullptr;
     unsigned int proto_len = 0;
     SSL_get0_alpn_selected(ssl_, &proto, &proto_len);
@@ -460,10 +493,7 @@ bool TlsSocket::PeerMatchesHost(const std::string& host) const {
   if (ssl_ == nullptr || state_ != State::kConnected) return false;
   X509* cert = SSL_get_peer_certificate(ssl_);
   if (cert == nullptr) return false;
-  const bool ok = IsIpLiteral(host)
-                      ? X509_check_ip_asc(cert, host.c_str(), 0) == 1
-                      : X509_check_host(cert, host.data(), host.size(),
-                                        X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS, nullptr) == 1;
+  const bool ok = CertMatchesName(cert, host);
   X509_free(cert);
   return ok;
 }

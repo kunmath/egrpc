@@ -58,10 +58,11 @@ bool DecodeBinValue(const std::string& value, std::vector<std::string>* out) {
 
 // Received metadata → context storage + string_ref views. `-bin` values
 // arrive base64-encoded (§5.1) and are exposed decoded, like upstream; a
-// comma-joined `-bin` value yields one entry per element, in order. A value
-// that fails to decode is kept raw (as a single entry) rather than silently
-// dropped. multimap nodes are stable, so the views point into the storage
-// safely.
+// comma-joined `-bin` value yields one entry per element, in order. The core
+// already fails a call carrying an undecodable `-bin` value with INTERNAL;
+// should one get here anyway it is kept raw (as a single entry) rather than
+// silently dropped. multimap nodes are stable, so the views point into the
+// storage safely.
 void DepositMetadata(const egrpc::internal::Http2Session::HeaderList& in,
                      std::multimap<std::string, std::string>* storage,
                      std::multimap<string_ref, string_ref>* view) {
@@ -338,7 +339,11 @@ grpc_connectivity_state Channel::GetState(bool try_to_connect) {
 bool Channel::WaitForStateChangeImpl(grpc_connectivity_state last_observed,
                                      std::chrono::steady_clock::time_point deadline) {
   for (;;) {
-    if (GetState(false) != last_observed) return true;
+    const grpc_connectivity_state state = GetState(false);
+    if (state != last_observed) return true;
+    // Upstream fails a watch on a SHUTDOWN channel at once: no further
+    // change can ever happen.
+    if (state == GRPC_CHANNEL_SHUTDOWN) return false;
     if (std::chrono::steady_clock::now() >= deadline) return false;
     const auto slice = NextSlice(deadline);
     if (!impl_) {
@@ -364,6 +369,18 @@ std::shared_ptr<Channel> Channel::FromImpl(std::unique_ptr<egrpc::internal::Chan
 std::shared_ptr<Channel> Channel::Lame(Status lame_status) {
   return std::shared_ptr<Channel>(new Channel(nullptr, std::move(lame_status)));
 }
+
+std::string Channel::GetLoadBalancingPolicyName() const { return "pick_first"; }
+
+std::string Channel::GetServiceConfigJSON() const { return std::string(); }
+
+namespace experimental {
+
+void ChannelResetConnectionBackoff(Channel* channel) {
+  if (channel != nullptr && channel->impl_) channel->impl_->ResetConnectionBackoff();
+}
+
+}  // namespace experimental
 
 Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientContext* context,
                                       const std::string& request, std::string* response) {

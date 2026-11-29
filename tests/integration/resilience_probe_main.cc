@@ -16,7 +16,7 @@
 //       [--wait-ms N] [--cancel-after-ms N] [--addr-ports P1,P2,...]
 //       [--payload-bytes N] [--permit-without-calls 0|1]
 //       [--wait-for-ready 0|1] [--gap-ms N] [--paths P1,P2,...]
-//       [--request-bytes N] [--post-wait-ms N]
+//       [--request-bytes N] [--post-wait-ms N] [--idle-timeout-ms N]
 //
 // MODE: reconnect_after_drop | reconnect_after_restart |
 //       wait_for_ready_matrix | wait_for_ready_late_server |
@@ -27,7 +27,9 @@
 //       tls_addr_fallback | shutdown_active_and_outliving_reader |
 //       shutdown_blackhole | shutdown_large_outbound | shutdown_hung_dns |
 //       shutdown_graceful_goaway | call_loop | unary_paths |
-//       multi_addr_prefers_last | multi_addr_once
+//       multi_addr_prefers_last | multi_addr_once | sticky_tf |
+//       reset_backoff | idle_timeout | preferred_needs_settings |
+//       reset_while_ready
 //
 // Output: line-buffered KEY=VALUE lines on stdout (status codes are numeric
 // gRPC codes, origins are "local" / "server"), ending with DONE=1. Exit 0 when
@@ -106,6 +108,7 @@ struct Args {
   std::vector<std::string> paths;          // unary_paths: one call per path, in order
   size_t request_bytes = 0;                // unary_paths: 0 = plain Point request
   int post_wait_ms = 0;                    // keepalive_*: idle after call 2
+  int idle_timeout_ms = -1;                // ChannelOptions::client_idle_timeout; -1 = default
 };
 
 int64_t MsBetween(Clock::time_point from, Clock::time_point to) {
@@ -196,6 +199,7 @@ ChannelOptions MakeOptions(const Args& a) {
   o.http2.keepalive_permit_without_calls = a.permit_without_calls;
   o.goaway_drain_timeout = milliseconds(a.goaway_drain_ms);
   o.shutdown_timeout = milliseconds(a.shutdown_timeout_ms);
+  if (a.idle_timeout_ms >= 0) o.client_idle_timeout = milliseconds(a.idle_timeout_ms);
   return o;
 }
 
@@ -1021,8 +1025,11 @@ int RunCallLoop(const Args& a) {
   std::string first_failure = "-";
   int first_failure_code = -1;
   int64_t first_failure_ms = -1;
+  int64_t max_call_ms = 0;
   while (MsSince(t0) < a.wait_ms) {
+    const auto tc = Clock::now();
     const auto r = Unary(*ch, a.deadline_ms, a.wait_for_ready);
+    max_call_ms = std::max(max_call_ms, MsSince(tc));
     ++calls;
     if (r.code == StatusCode::kOk) {
       ++ok;
@@ -1042,6 +1049,7 @@ int RunCallLoop(const Args& a) {
   std::printf("FIRST_FAILURE_STATUS=%d\n", first_failure_code);
   std::printf("FIRST_FAILURE_MS=%lld\n", static_cast<long long>(first_failure_ms));
   std::printf("FIRST_FAILURE_MESSAGE=%s\n", first_failure.c_str());
+  std::printf("MAX_CALL_MS=%lld\n", static_cast<long long>(max_call_ms));
   std::printf("STATE_AT_END=%s\n", StateName(ch->state()));
   std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
   ch->Shutdown();
@@ -1141,6 +1149,272 @@ int RunMultiAddrPrefersLast(const Args& a) {
   return 0;
 }
 
+// --- Sticky TRANSIENT_FAILURE / backoff reset / idle timeout -----------------
+
+// Blocks until pytest writes a line on stdin (after it changed the servers).
+bool WaitForStdinLine() {
+  std::fflush(stdout);
+  char line[64];
+  if (std::fgets(line, sizeof(line), stdin) == nullptr) {
+    std::fprintf(stderr, "stdin closed before the continue signal\n");
+    return false;
+  }
+  return true;
+}
+
+// Records every published connectivity state (from WaitForStateChange) on a
+// helper thread, in order, starting with the current one.
+class StateRecorder {
+ public:
+  // Returns once the current state has been recorded.
+  explicit StateRecorder(ChannelImpl& ch) : ch_(ch), thread_([this] { Run(); }) {
+    while (!sampled_.load()) std::this_thread::sleep_for(milliseconds(1));
+  }
+  ~StateRecorder() { Stop(); }
+  StateRecorder(const StateRecorder&) = delete;
+  StateRecorder& operator=(const StateRecorder&) = delete;
+
+  void Stop() {
+    stop_.store(true);
+    if (thread_.joinable()) thread_.join();
+  }
+  // Valid after Stop(): comma-separated state names.
+  std::string Joined() const {
+    std::string out;
+    for (const auto s : states_) {
+      if (!out.empty()) out += ",";
+      out += StateName(s);
+    }
+    return out;
+  }
+
+ private:
+  void Run() {
+    while (!stop_.load()) {
+      const auto s = ch_.state();
+      if (states_.empty() || states_.back() != s) states_.push_back(s);
+      sampled_.store(true);
+      ch_.WaitForStateChange(s, Clock::now() + milliseconds(20));
+    }
+  }
+
+  ChannelImpl& ch_;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> sampled_{false};
+  std::vector<ChannelImpl::ConnectivityState> states_;
+  std::thread thread_;  // last: started after the other members exist
+};
+
+// gRFC A62 sticky TRANSIENT_FAILURE against a peer that accepts TCP but never
+// speaks TLS (each attempt fails at --connect-timeout-ms): the first
+// fail-fast call fails at the connect timeout; the next attempt starts and
+// the channel still reports TRANSIENT_FAILURE, so a fail-fast call fails at
+// once while a wait-for-ready call queues. Then pytest makes the peer a
+// real server (stdin signal) and the queued call succeeds.
+int RunStickyTransientFailure(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  StateRecorder recorder(*ch);
+  auto t = Clock::now();
+  const auto r1 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  std::printf("CALL1_STATUS=%d\n", Code(r1));
+  std::printf("CALL1_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL1_MESSAGE=%s\n", OneLine(r1.message).c_str());
+  std::printf("STATE_AFTER_CALL1=%s\n", StateName(ch->state()));
+
+  const bool attempt2 = PollUntil([&] { return ch->connect_attempts() >= 2; });
+  std::printf("ATTEMPT2_STARTED=%d\n", attempt2 ? 1 : 0);
+  std::printf("STATE_DURING_ATTEMPT2=%s\n", StateName(ch->state()));
+
+  auto hw = ch->StartCall(CallMode::kUnary, kGetFeature, PointBytes(), {}, DeadlineIn(15000),
+                          /*preallocated_id=*/0, /*prebound_completion=*/nullptr,
+                          /*wait_for_ready=*/true);
+  t = Clock::now();
+  const auto ff = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  std::printf("FF_STATUS=%d\n", Code(ff));
+  std::printf("FF_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("FF_ORIGIN=%s\n", OriginName(ff.origin));
+  std::printf("FF_MESSAGE=%s\n", OneLine(ff.message).c_str());
+  std::printf("CONNECT_ATTEMPTS_AT_FF=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+  std::printf("STATE_AFTER_FF=%s\n", StateName(ch->state()));
+  std::printf("WFR_DONE_BEFORE_SWITCH=%d\n", hw.completion->is_done() ? 1 : 0);
+  std::printf("SWITCH=1\n");
+  if (!WaitForStdinLine()) {
+    ch->Shutdown();
+    return 1;
+  }
+  t = Clock::now();
+  const auto& wr = hw.completion->Wait();
+  std::printf("WFR_AFTER_SWITCH_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  PrintResult("WFR", wr);
+  std::printf("STATE_AT_END=%s\n", StateName(ch->state()));
+  recorder.Stop();
+  std::printf("STATES=%s\n", recorder.Joined().c_str());
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// ResetConnectionBackoff: call 1 fails against a closed port, leaving the
+// channel in TRANSIENT_FAILURE with a long (--initial-backoff-ms) reconnect
+// timer. pytest starts the server (stdin signal); the channel does not
+// notice until ResetConnectionBackoff(), which reconnects at once.
+int RunResetBackoff(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  const auto r1 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  std::printf("CALL1_STATUS=%d\n", Code(r1));
+  std::printf("STATE_AFTER_CALL1=%s\n", StateName(ch->state()));
+  std::printf("READY_FOR_SERVER=1\n");
+  if (!WaitForStdinLine()) {
+    ch->Shutdown();
+    return 1;
+  }
+  std::this_thread::sleep_for(milliseconds(a.wait_ms));
+  std::printf("STATE_BEFORE_RESET=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS_BEFORE_RESET=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+  const auto t = Clock::now();
+  ch->ResetConnectionBackoff();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("RESET_READY=%d\n", ready ? 1 : 0);
+  std::printf("RESET_TO_READY_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CONNECT_ATTEMPTS_AFTER_RESET=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+  PrintResult("CALL2", Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false));
+  // On a READY channel the reset only clears the backoff state.
+  ch->ResetConnectionBackoff();
+  std::this_thread::sleep_for(milliseconds(100));
+  std::printf("STATE_AFTER_READY_RESET=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// Client idle timeout (--idle-timeout-ms): calls --gap-ms apart for
+// --wait-ms keep one connection busy past the timeout; then the idle
+// connection is closed (GOAWAY) and the channel goes IDLE without
+// reconnecting; RequestConnect() (GetState(true)) connects again from IDLE;
+// that unused connection idles out too; the next call reconnects.
+int RunIdleTimeout(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  const auto t0 = Clock::now();
+  int busy_calls = 0;
+  int busy_failures = 0;
+  std::string busy_names;
+  while (MsSince(t0) < a.wait_ms) {
+    const auto r = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+    ++busy_calls;
+    if (r.code != StatusCode::kOk) ++busy_failures;
+    if (!busy_names.empty()) busy_names += ",";
+    busy_names += FeatureName(r);
+    if (a.gap_ms > 0) std::this_thread::sleep_for(milliseconds(a.gap_ms));
+  }
+  const auto last_call_end = Clock::now() - milliseconds(a.gap_ms);
+  std::printf("BUSY_CALLS=%d\n", busy_calls);
+  std::printf("BUSY_FAILURES=%d\n", busy_failures);
+  std::printf("BUSY_NAMES=%s\n", busy_names.c_str());
+  std::printf("CONNECT_ATTEMPTS_AFTER_BUSY=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+
+  const auto idle = ChannelImpl::ConnectivityState::kIdle;
+  const bool went_idle = PollUntil([&] { return ch->state() == idle; });
+  std::printf("WENT_IDLE=%d\n", went_idle ? 1 : 0);
+  std::printf("IDLE_AFTER_MS=%lld\n", static_cast<long long>(MsSince(last_call_end)));
+  std::this_thread::sleep_for(milliseconds(a.post_wait_ms));
+  std::printf("STATE_AFTER_IDLE_WAIT=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS_WHILE_IDLE=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+
+  ch->RequestConnect();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("REQUEST_CONNECT_READY=%d\n", ready ? 1 : 0);
+  std::printf("CONNECT_ATTEMPTS_AFTER_REQUEST=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+  const auto t_ready = Clock::now();
+  const bool idle_again = PollUntil([&] { return ch->state() == idle; });
+  std::printf("IDLE_AGAIN=%d\n", idle_again ? 1 : 0);
+  std::printf("IDLE_AGAIN_AFTER_MS=%lld\n", static_cast<long long>(MsSince(t_ready)));
+
+  PrintResult("CALL2", Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false));
+  std::printf("STATE_AFTER_CALL2=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// preferred_address_ is committed at SETTINGS, not at TLS completion.
+// Resolver: [A, B] (--addr-ports). Phase 1: A rejects, B serves -> B is
+// preferred; B's connection then drops (channel IDLE). Phase 2 (stdin):
+// B rejects, A completes TLS + ALPN h2 but never sends SETTINGS -> call 2
+// fails at the connect timeout. Phase 3 (stdin): B serves again; the
+// wait-for-ready call 3 must reach B first (A must not have become
+// preferred, or every attempt would stall on A).
+int RunPreferredNeedsSettings(const Args& a) {
+  auto resolves = std::make_shared<std::atomic<int>>(0);
+  ChannelOptions opts = MakeOptions(a);
+  opts.resolve_fn = AddrPortsResolver(a, resolves);
+  auto ch = MakeChannel(a, std::move(opts));
+  PrintResult("CALL1", Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false));
+  const bool lost =
+      PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; });
+  std::printf("CONNECTION_LOST=%d\n", lost ? 1 : 0);
+  std::printf("STATE_BEFORE_CALL2=%s\n", StateName(ch->state()));
+  std::printf("PHASE1_DONE=1\n");
+  if (!WaitForStdinLine()) {
+    ch->Shutdown();
+    return 1;
+  }
+  auto t = Clock::now();
+  const auto r2 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  PrintResult("CALL2", r2);
+  std::printf("CALL2_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL2_MESSAGE=%s\n", OneLine(r2.message).c_str());
+  std::printf("PHASE2_DONE=1\n");
+  if (!WaitForStdinLine()) {
+    ch->Shutdown();
+    return 1;
+  }
+  t = Clock::now();
+  const auto r3 = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/true);
+  PrintResult("CALL3", r3);
+  std::printf("CALL3_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CALL3_MESSAGE=%s\n", OneLine(r3.message).c_str());
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// ResetConnectionBackoff while READY must not forget when the connection
+// became READY: connect without a call (RequestConnect), reset the backoff,
+// then the server GOAWAYs the never-used connection after its hold. Past
+// --ready-stability-ms that is a lost stable connection (IDLE, the next
+// fail-fast call reconnects); before it, a failed attempt (TRANSIENT_FAILURE).
+int RunResetWhileReady(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  ch->RequestConnect();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("READY=%d\n", ready ? 1 : 0);
+  ch->ResetConnectionBackoff();
+  std::this_thread::sleep_for(milliseconds(20));
+  std::printf("STATE_AFTER_RESET=%s\n", StateName(ch->state()));
+  const auto t_ready = Clock::now();
+  const bool lost =
+      PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; });
+  std::printf("CONNECTION_LOST=%d\n", lost ? 1 : 0);
+  std::printf("LOST_AFTER_MS=%lld\n", static_cast<long long>(MsSince(t_ready)));
+  std::printf("STATE_AFTER_LOSS=%s\n", StateName(ch->state()));
+  const auto t = Clock::now();
+  const auto r = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+  PrintResult("CALL1", r);
+  std::printf("CALL1_ELAPSED_MS=%lld\n", static_cast<long long>(MsSince(t)));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
 bool ParseArgs(int argc, char** argv, Args* a) {
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
@@ -1205,6 +1479,8 @@ bool ParseArgs(int argc, char** argv, Args* a) {
       }
     } else if (flag == "--post-wait-ms") {
       a->post_wait_ms = std::atoi(v);
+    } else if (flag == "--idle-timeout-ms") {
+      a->idle_timeout_ms = std::atoi(v);
     } else if (flag == "--request-bytes") {
       a->request_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10));
     } else {
@@ -1249,6 +1525,11 @@ int main(int argc, char** argv) {
       {"unary_paths", RunUnaryPaths},
       {"multi_addr_prefers_last", RunMultiAddrPrefersLast},
       {"multi_addr_once", RunMultiAddrOnce},
+      {"sticky_tf", RunStickyTransientFailure},
+      {"reset_backoff", RunResetBackoff},
+      {"idle_timeout", RunIdleTimeout},
+      {"preferred_needs_settings", RunPreferredNeedsSettings},
+      {"reset_while_ready", RunResetWhileReady},
   };
   for (const auto& m : kModes) {
     if (a.mode == m.first) {

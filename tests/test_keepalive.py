@@ -181,6 +181,7 @@ def test_goaway_too_many_pings_reported(certs, keepalive_probe_bin):
 # ``egrpc_resilience_probe`` against multi-connection server modes.
 
 _OK = 0
+_DEADLINE_EXCEEDED = 4
 
 
 # Sanitizer builds (EGRPC_BUILD_DIR=build-asan/-tsan): UBSan recovers by
@@ -393,3 +394,43 @@ def test_idle_keepalive_opt_in_trips_strict_upstream_server(
     assert "too_many_pings" in result.stderr, msg
     assert int(kv["EFFECTIVE_KEEPALIVE_MS"]) >= 400, msg
     assert int(kv["CONNECT_ATTEMPTS"]) >= 2, msg
+
+
+def _run_ping_outlives_call(certs, probe_bin, keepalive_time_ms):
+    # shutdown_blackhole: the first request gets initial :status 200 headers,
+    # then the peer goes dead (no reads, no writes -- PINGs are never acked).
+    with H2TestServer(certs.cert, certs.key, mode="shutdown_blackhole") as srv:
+        return _run_resilience(
+            probe_bin, certs, srv.port, "keepalive_idle_reconnect",
+            "--keepalive-time-ms", str(keepalive_time_ms),
+            "--keepalive-timeout-ms", "500",
+            # Default: no idle pings -- the no-streams gate is in force.
+            "--permit-without-calls", "0",
+            "--deadline-ms", "450",
+            "--wait-ms", "1500",
+            "--shutdown-timeout-ms", "500",
+        )
+
+
+def test_outstanding_ping_detects_dead_peer_after_call_ends(certs, resilience_probe_bin):
+    """The peer stops responding mid-call. A keepalive PING goes out during
+    the call (150 ms after the last read), then the call ends locally at its
+    450 ms deadline, leaving no streams. The unanswered PING keeps its
+    watchdog anyway: the connection is declared dead ~500 ms after the PING
+    (with no further calls) and the channel goes IDLE -- instead of sitting
+    READY on a dead connection until the next call."""
+    _, kv, msg = _run_ping_outlives_call(certs, resilience_probe_bin, 150)
+    assert kv["CALL1_STATUS"] == str(_DEADLINE_EXCEEDED), msg
+    assert kv["STATE_BEFORE_CALL2"] == "IDLE", msg
+    # Detected without a reconnect: nothing was queued.
+    assert kv["CONNECT_ATTEMPTS_BEFORE_CALL2"] == "1", msg
+
+
+def test_no_ping_in_flight_when_call_ends_keeps_idle_connection(certs, resilience_probe_bin):
+    """Control: keepalive_time (2 s) exceeds the call, so no PING is in flight
+    when it ends; without permit_without_calls the idle connection is never
+    probed and stays READY (the no-streams gate)."""
+    _, kv, msg = _run_ping_outlives_call(certs, resilience_probe_bin, 2000)
+    assert kv["CALL1_STATUS"] == str(_DEADLINE_EXCEEDED), msg
+    assert kv["STATE_BEFORE_CALL2"] == "READY", msg
+    assert kv["CONNECT_ATTEMPTS_BEFORE_CALL2"] == "1", msg

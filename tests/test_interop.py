@@ -1,6 +1,6 @@
 """M8 acceptance (design §8): upstream gRPC interop subset.
 
-``egrpc_interop_client`` — built from the vendored gRPC v1.82.0 testing protos
+``egrpc_interop_client`` — built from the vendored gRPC v1.85.4 testing protos
 and UNMODIFIED grpc_cpp_plugin output over egrpc's grpcpp shim — runs the
 selected/adapted in-scope upstream interop cases against a real grpcio
 ``TestService`` that mirrors upstream ``tests/interop/service.py``. See
@@ -29,6 +29,8 @@ _CASES = (
     "cancel_after_begin",
     "unimplemented_method",
     "unimplemented_service",
+    "rpc_soak",
+    "long_lived_channel",
 )
 
 # Sanitizer builds (EGRPC_BUILD_DIR=build-asan/-tsan): UBSan recovers by

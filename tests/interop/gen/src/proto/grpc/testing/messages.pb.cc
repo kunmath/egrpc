@@ -131,6 +131,7 @@ PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORIT
 PROTOBUF_CONSTEXPR ResponseParameters::ResponseParameters(
     ::_pbi::ConstantInitialized): _impl_{
     /*decltype(_impl_.compressed_)*/nullptr
+  , /*decltype(_impl_.fill_peer_socket_address_)*/nullptr
   , /*decltype(_impl_.size_)*/0
   , /*decltype(_impl_.interval_us_)*/0
   , /*decltype(_impl_._cached_size_)*/{}} {}
@@ -162,7 +163,8 @@ struct StreamingOutputCallRequestDefaultTypeInternal {
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 StreamingOutputCallRequestDefaultTypeInternal _StreamingOutputCallRequest_default_instance_;
 PROTOBUF_CONSTEXPR StreamingOutputCallResponse::StreamingOutputCallResponse(
     ::_pbi::ConstantInitialized): _impl_{
-    /*decltype(_impl_.payload_)*/nullptr
+    /*decltype(_impl_.peer_socket_address_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
+  , /*decltype(_impl_.payload_)*/nullptr
   , /*decltype(_impl_._cached_size_)*/{}} {}
 struct StreamingOutputCallResponseDefaultTypeInternal {
   PROTOBUF_CONSTEXPR StreamingOutputCallResponseDefaultTypeInternal()
@@ -2875,11 +2877,16 @@ std::string StreamingInputCallResponse::GetTypeName() const {
 class ResponseParameters::_Internal {
  public:
   static const ::grpc::testing::BoolValue& compressed(const ResponseParameters* msg);
+  static const ::grpc::testing::BoolValue& fill_peer_socket_address(const ResponseParameters* msg);
 };
 
 const ::grpc::testing::BoolValue&
 ResponseParameters::_Internal::compressed(const ResponseParameters* msg) {
   return *msg->_impl_.compressed_;
+}
+const ::grpc::testing::BoolValue&
+ResponseParameters::_Internal::fill_peer_socket_address(const ResponseParameters* msg) {
+  return *msg->_impl_.fill_peer_socket_address_;
 }
 ResponseParameters::ResponseParameters(::PROTOBUF_NAMESPACE_ID::Arena* arena,
                          bool is_message_owned)
@@ -2892,6 +2899,7 @@ ResponseParameters::ResponseParameters(const ResponseParameters& from)
   ResponseParameters* const _this = this; (void)_this;
   new (&_impl_) Impl_{
       decltype(_impl_.compressed_){nullptr}
+    , decltype(_impl_.fill_peer_socket_address_){nullptr}
     , decltype(_impl_.size_){}
     , decltype(_impl_.interval_us_){}
     , /*decltype(_impl_._cached_size_)*/{}};
@@ -2899,6 +2907,9 @@ ResponseParameters::ResponseParameters(const ResponseParameters& from)
   _internal_metadata_.MergeFrom<std::string>(from._internal_metadata_);
   if (from._internal_has_compressed()) {
     _this->_impl_.compressed_ = new ::grpc::testing::BoolValue(*from._impl_.compressed_);
+  }
+  if (from._internal_has_fill_peer_socket_address()) {
+    _this->_impl_.fill_peer_socket_address_ = new ::grpc::testing::BoolValue(*from._impl_.fill_peer_socket_address_);
   }
   ::memcpy(&_impl_.size_, &from._impl_.size_,
     static_cast<size_t>(reinterpret_cast<char*>(&_impl_.interval_us_) -
@@ -2912,6 +2923,7 @@ inline void ResponseParameters::SharedCtor(
   (void)is_message_owned;
   new (&_impl_) Impl_{
       decltype(_impl_.compressed_){nullptr}
+    , decltype(_impl_.fill_peer_socket_address_){nullptr}
     , decltype(_impl_.size_){0}
     , decltype(_impl_.interval_us_){0}
     , /*decltype(_impl_._cached_size_)*/{}
@@ -2930,6 +2942,7 @@ ResponseParameters::~ResponseParameters() {
 inline void ResponseParameters::SharedDtor() {
   GOOGLE_DCHECK(GetArenaForAllocation() == nullptr);
   if (this != internal_default_instance()) delete _impl_.compressed_;
+  if (this != internal_default_instance()) delete _impl_.fill_peer_socket_address_;
 }
 
 void ResponseParameters::SetCachedSize(int size) const {
@@ -2946,6 +2959,10 @@ void ResponseParameters::Clear() {
     delete _impl_.compressed_;
   }
   _impl_.compressed_ = nullptr;
+  if (GetArenaForAllocation() == nullptr && _impl_.fill_peer_socket_address_ != nullptr) {
+    delete _impl_.fill_peer_socket_address_;
+  }
+  _impl_.fill_peer_socket_address_ = nullptr;
   ::memset(&_impl_.size_, 0, static_cast<size_t>(
       reinterpret_cast<char*>(&_impl_.interval_us_) -
       reinterpret_cast<char*>(&_impl_.size_)) + sizeof(_impl_.interval_us_));
@@ -2978,6 +2995,14 @@ const char* ResponseParameters::_InternalParse(const char* ptr, ::_pbi::ParseCon
       case 3:
         if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 26)) {
           ptr = ctx->ParseMessage(_internal_mutable_compressed(), ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // .grpc.testing.BoolValue fill_peer_socket_address = 4;
+      case 4:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 34)) {
+          ptr = ctx->ParseMessage(_internal_mutable_fill_peer_socket_address(), ptr);
           CHK_(ptr);
         } else
           goto handle_unusual;
@@ -3030,6 +3055,13 @@ uint8_t* ResponseParameters::_InternalSerialize(
         _Internal::compressed(this).GetCachedSize(), target, stream);
   }
 
+  // .grpc.testing.BoolValue fill_peer_socket_address = 4;
+  if (this->_internal_has_fill_peer_socket_address()) {
+    target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+      InternalWriteMessage(4, _Internal::fill_peer_socket_address(this),
+        _Internal::fill_peer_socket_address(this).GetCachedSize(), target, stream);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = stream->WriteRaw(_internal_metadata_.unknown_fields<std::string>(::PROTOBUF_NAMESPACE_ID::internal::GetEmptyString).data(),
         static_cast<int>(_internal_metadata_.unknown_fields<std::string>(::PROTOBUF_NAMESPACE_ID::internal::GetEmptyString).size()), target);
@@ -3051,6 +3083,13 @@ size_t ResponseParameters::ByteSizeLong() const {
     total_size += 1 +
       ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(
         *_impl_.compressed_);
+  }
+
+  // .grpc.testing.BoolValue fill_peer_socket_address = 4;
+  if (this->_internal_has_fill_peer_socket_address()) {
+    total_size += 1 +
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(
+        *_impl_.fill_peer_socket_address_);
   }
 
   // int32 size = 1;
@@ -3087,6 +3126,10 @@ void ResponseParameters::MergeFrom(const ResponseParameters& from) {
   if (from._internal_has_compressed()) {
     _this->_internal_mutable_compressed()->::grpc::testing::BoolValue::MergeFrom(
         from._internal_compressed());
+  }
+  if (from._internal_has_fill_peer_socket_address()) {
+    _this->_internal_mutable_fill_peer_socket_address()->::grpc::testing::BoolValue::MergeFrom(
+        from._internal_fill_peer_socket_address());
   }
   if (from._internal_size() != 0) {
     _this->_internal_set_size(from._internal_size());
@@ -3490,10 +3533,19 @@ StreamingOutputCallResponse::StreamingOutputCallResponse(const StreamingOutputCa
   : ::PROTOBUF_NAMESPACE_ID::MessageLite() {
   StreamingOutputCallResponse* const _this = this; (void)_this;
   new (&_impl_) Impl_{
-      decltype(_impl_.payload_){nullptr}
+      decltype(_impl_.peer_socket_address_){}
+    , decltype(_impl_.payload_){nullptr}
     , /*decltype(_impl_._cached_size_)*/{}};
 
   _internal_metadata_.MergeFrom<std::string>(from._internal_metadata_);
+  _impl_.peer_socket_address_.InitDefault();
+  #ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+    _impl_.peer_socket_address_.Set("", GetArenaForAllocation());
+  #endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  if (!from._internal_peer_socket_address().empty()) {
+    _this->_impl_.peer_socket_address_.Set(from._internal_peer_socket_address(), 
+      _this->GetArenaForAllocation());
+  }
   if (from._internal_has_payload()) {
     _this->_impl_.payload_ = new ::grpc::testing::Payload(*from._impl_.payload_);
   }
@@ -3505,9 +3557,14 @@ inline void StreamingOutputCallResponse::SharedCtor(
   (void)arena;
   (void)is_message_owned;
   new (&_impl_) Impl_{
-      decltype(_impl_.payload_){nullptr}
+      decltype(_impl_.peer_socket_address_){}
+    , decltype(_impl_.payload_){nullptr}
     , /*decltype(_impl_._cached_size_)*/{}
   };
+  _impl_.peer_socket_address_.InitDefault();
+  #ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+    _impl_.peer_socket_address_.Set("", GetArenaForAllocation());
+  #endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
 }
 
 StreamingOutputCallResponse::~StreamingOutputCallResponse() {
@@ -3521,6 +3578,7 @@ StreamingOutputCallResponse::~StreamingOutputCallResponse() {
 
 inline void StreamingOutputCallResponse::SharedDtor() {
   GOOGLE_DCHECK(GetArenaForAllocation() == nullptr);
+  _impl_.peer_socket_address_.Destroy();
   if (this != internal_default_instance()) delete _impl_.payload_;
 }
 
@@ -3534,6 +3592,7 @@ void StreamingOutputCallResponse::Clear() {
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
 
+  _impl_.peer_socket_address_.ClearToEmpty();
   if (GetArenaForAllocation() == nullptr && _impl_.payload_ != nullptr) {
     delete _impl_.payload_;
   }
@@ -3552,6 +3611,16 @@ const char* StreamingOutputCallResponse::_InternalParse(const char* ptr, ::_pbi:
         if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 10)) {
           ptr = ctx->ParseMessage(_internal_mutable_payload(), ptr);
           CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // string peer_socket_address = 2;
+      case 2:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 18)) {
+          auto str = _internal_mutable_peer_socket_address();
+          ptr = ::_pbi::InlineGreedyStringParser(str, ptr, ctx);
+          CHK_(ptr);
+          CHK_(::_pbi::VerifyUTF8(str, nullptr));
         } else
           goto handle_unusual;
         continue;
@@ -3591,6 +3660,16 @@ uint8_t* StreamingOutputCallResponse::_InternalSerialize(
         _Internal::payload(this).GetCachedSize(), target, stream);
   }
 
+  // string peer_socket_address = 2;
+  if (!this->_internal_peer_socket_address().empty()) {
+    ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::VerifyUtf8String(
+      this->_internal_peer_socket_address().data(), static_cast<int>(this->_internal_peer_socket_address().length()),
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::SERIALIZE,
+      "grpc.testing.StreamingOutputCallResponse.peer_socket_address");
+    target = stream->WriteStringMaybeAliased(
+        2, this->_internal_peer_socket_address(), target);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = stream->WriteRaw(_internal_metadata_.unknown_fields<std::string>(::PROTOBUF_NAMESPACE_ID::internal::GetEmptyString).data(),
         static_cast<int>(_internal_metadata_.unknown_fields<std::string>(::PROTOBUF_NAMESPACE_ID::internal::GetEmptyString).size()), target);
@@ -3606,6 +3685,13 @@ size_t StreamingOutputCallResponse::ByteSizeLong() const {
   uint32_t cached_has_bits = 0;
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
+
+  // string peer_socket_address = 2;
+  if (!this->_internal_peer_socket_address().empty()) {
+    total_size += 1 +
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::StringSize(
+        this->_internal_peer_socket_address());
+  }
 
   // .grpc.testing.Payload payload = 1;
   if (this->_internal_has_payload()) {
@@ -3635,6 +3721,9 @@ void StreamingOutputCallResponse::MergeFrom(const StreamingOutputCallResponse& f
   uint32_t cached_has_bits = 0;
   (void) cached_has_bits;
 
+  if (!from._internal_peer_socket_address().empty()) {
+    _this->_internal_set_peer_socket_address(from._internal_peer_socket_address());
+  }
   if (from._internal_has_payload()) {
     _this->_internal_mutable_payload()->::grpc::testing::Payload::MergeFrom(
         from._internal_payload());
@@ -3655,7 +3744,13 @@ bool StreamingOutputCallResponse::IsInitialized() const {
 
 void StreamingOutputCallResponse::InternalSwap(StreamingOutputCallResponse* other) {
   using std::swap;
+  auto* lhs_arena = GetArenaForAllocation();
+  auto* rhs_arena = other->GetArenaForAllocation();
   _internal_metadata_.InternalSwap(&other->_internal_metadata_);
+  ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr::InternalSwap(
+      &_impl_.peer_socket_address_, lhs_arena,
+      &other->_impl_.peer_socket_address_, rhs_arena
+  );
   swap(_impl_.payload_, other->_impl_.payload_);
 }
 

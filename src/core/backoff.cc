@@ -110,6 +110,12 @@ Backoff::Step Backoff::OnFailure(TimePoint now) {
   return Step{ToMs(base_ms * factor), CurrentConnectTimeout()};
 }
 
+void Backoff::ResetAttempts() {
+  const auto ready_since = ready_since_;
+  Reset();
+  ready_since_ = ready_since;
+}
+
 void Backoff::Reset() {
   attempt_ = 0;
   last_base_backoff_ = std::chrono::milliseconds(0);

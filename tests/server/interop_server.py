@@ -17,7 +17,7 @@
 # harness (InteropTestServer); servicer logic is otherwise unchanged.
 """Upstream-grpcio TLS interop TestService server for egrpc M8.
 
-Compatibility oracle (design §7, Ring 3): serves the UNMODIFIED gRPC v1.82.0
+Compatibility oracle (design §7, Ring 3): serves the UNMODIFIED gRPC v1.85.4
 ``grpc.testing.TestService`` from the vendored protos in ``tests/interop/proto``
 with a servicer that mirrors upstream
 ``src/python/grpcio_tests/tests/interop/service.py`` line for line.
@@ -89,7 +89,7 @@ def _generate_stubs_uncached():
     return empty_pb2, messages_pb2, test_pb2_grpc
 
 
-# --- Mirror of upstream grpc-1.82.0 tests/interop/service.py ---------------
+# --- Mirror of upstream grpc-1.85.4 tests/interop/service.py ---------------
 
 _INITIAL_METADATA_KEY = "x-grpc-test-echo-initial"
 _TRAILING_METADATA_KEY = "x-grpc-test-echo-trailing-bin"
