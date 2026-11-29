@@ -351,6 +351,7 @@ class ChannelImpl {
   TimerId address_timer_ = 0;
   TimerId idle_timer_ = 0;
   std::chrono::steady_clock::time_point last_call_activity_{};
+  std::chrono::steady_clock::time_point ready_at_{};  // current connection's READY time
   // Addresses of the current attempt (filtered, in try order) and the one
   // that last completed a connection, tried first next time.
   std::vector<ResolvedAddress> attempt_addresses_;

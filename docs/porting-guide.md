@@ -160,11 +160,15 @@ lame channel.
 
 Certificate hostname verification follows upstream's `tsi` rules: the name
 is matched against the certificate's subjectAltName entries, and the subject
-CN is consulted **only when the certificate has no subjectAltName extension
-at all** (a certificate with SANs but no matching DNS SAN is rejected even if
-its CN matches). Wildcards must be a whole left-most label (`*.example.com`);
-partial wildcards such as `f*.example.com` never match. IP-literal targets
-are matched against IP SANs.
+CN is consulted **only when the certificate has no DNS, URI, email or IP
+subjectAltName** (other SAN types, such as `otherName`, do not count). A
+certificate with, say, only an IP or URI SAN is therefore rejected for a
+host name even if its CN matches. Wildcards must be a whole left-most label
+(`*.example.com`); partial wildcards such as `f*.example.com` never match.
+IP-literal targets are matched against IP SANs. A fully qualified name's
+terminal root dot is ignored: target `"api.example.com."` sends SNI and
+verifies as `api.example.com` (certificates never carry the dot), and a
+per-call authority `"api.example.com."` passes the call-host check below.
 
 **mTLS with an in-memory identity** works as upstream: set both
 `pem_private_key` (unencrypted PEM key) and `pem_cert_chain` (PEM leaf
@@ -198,12 +202,20 @@ auto channel = grpc::CreateChannel("api.example.com:443", grpc::SslCredentials(s
   (treated as unset). Upstream documents it as a testing knob; prefer
   certificates that match the real host name.
 - `grpc::ClientContext::set_authority(authority)` overrides `:authority` for
-  a single call (unary or server-streaming). As upstream, its host must be
-  covered by the server certificate the connection verified (or equal the
-  channel's TLS name, or — when an SSL target name override is configured —
-  the channel's original target host, upstream's `SslCheckCallHost`
-  exception); otherwise the call fails with `UNAUTHENTICATED` without being
-  sent.
+  a single call (unary or server-streaming).
+- As upstream (`SslCheckCallHost`), **every** call's `:authority` — the
+  per-call one, else the channel default (`GRPC_ARG_DEFAULT_AUTHORITY`, the
+  override, or `host:port`) — is checked: its host must be covered by the
+  server certificate the connection verified, or equal the channel's TLS
+  name, or — when an SSL target name override is configured — equal (raw,
+  port included) the name upstream's security connector was created for
+  (the default authority's host; without `GRPC_ARG_DEFAULT_AUTHORITY` that is the override itself). Otherwise the call
+  fails with `UNAUTHENTICATED` without being sent. Plain channels are
+  unaffected (their default authority is the verified name). With an
+  override, a `GRPC_ARG_DEFAULT_AUTHORITY` whose host the certificate does
+  not cover makes every call without `set_authority` fail, e.g. override
+  `foo.test` (the cert's only name) plus default authority
+  `alias.test:8443`.
 
 Authority and name-override values containing ASCII control characters yield
 an `INVALID_ARGUMENT` lame channel.
@@ -306,7 +318,7 @@ other key is accepted and silently ignored:
 | `GRPC_ARG_MAX_RECONNECT_BACKOFF_MS` | `max_reconnect_backoff` | values `> 0` |
 | `GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH` (`SetMaxReceiveMessageSize`) | `max_receive_message_size` | values `>= 0`; upstream's `-1` (unlimited) is ignored, the 4 MiB bound stays |
 | `GRPC_ARG_MAX_SEND_MESSAGE_LENGTH` (`SetMaxSendMessageSize`) | `max_send_message_size` | values `>= 0` (`0` allows only empty messages); upstream's `-1` (unlimited) is the default |
-| `GRPC_ARG_PRIMARY_USER_AGENT_STRING` (`SetUserAgentPrefix`) | `user_agent_prefix` | string without ASCII control characters; `GRPC_ARG_PRIMARY_USER_AGENT` is an egrpc alias for the same key |
+| `GRPC_ARG_PRIMARY_USER_AGENT_STRING` (`SetUserAgentPrefix`) | `user_agent_prefix` | string without ASCII control characters; `GRPC_ARG_PRIMARY_USER_AGENT` is an egrpc alias for the same key. As upstream, `SetUserAgentPrefix` prepends to an already-set value (`"new old"`); an empty prefix is a no-op |
 | `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS` | `client_idle_timeout` | default 30 min; `INT_MAX` (upstream's "infinite") or `<= 0` disables |
 | `GRPC_ARG_DEFAULT_AUTHORITY` | default `:authority` | string; see [Authority and TLS server name](#authority-and-tls-server-name) |
 | `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG` (`SetSslTargetNameOverride`) | TLS SNI + hostname verification name (+ default `:authority`) | string; `:port` / `[]` stripped for TLS; empty is ignored |
@@ -364,15 +376,19 @@ without blocking on the network.
   `UNAVAILABLE` failures may have executed server-side, so only retry
   non-idempotent unary calls if your application tolerates duplicates.
 - When a READY connection is lost (GOAWAY, keepalive timeout, socket error,
-  peer close) after it carried at least one stream or stayed READY for at
-  least `ready_stability_threshold` (60 s), the channel goes to **IDLE**, not
-  TRANSIENT_FAILURE (gRFC A62, as upstream), calls started meanwhile queue
-  rather than fail, and it reconnects **immediately** if calls are queued.
-- A READY connection lost before carrying any stream and before
-  `ready_stability_threshold` (a connection that came up and died idle, e.g.
-  a crash-looping server sending SETTINGS then GOAWAY) counts as a **failed
-  connection attempt**: TRANSIENT_FAILURE plus backoff, exactly as if the
-  connect had failed. Upstream has no such anti-flap rule.
+  peer close) the channel goes to **IDLE**, not TRANSIENT_FAILURE (gRFC A62,
+  as upstream), calls started meanwhile queue rather than fail, and it
+  reconnects **immediately** if calls are queued — otherwise not until a
+  call or `GetState(true)` needs a connection.
+- Anti-flap exception: a READY connection lost **before carrying any
+  stream** and within the **anti-flap window** of reaching READY —
+  `min(ready_stability_threshold, max(initial backoff, 1 s))`, i.e. **1 s**
+  by default — counts as a **failed connection attempt**: TRANSIENT_FAILURE
+  plus backoff, exactly as if the connect had failed. This catches a
+  crash-looping server that sends SETTINGS then GOAWAY every time. A healthy
+  server that closes an unused connection later than that (e.g. its
+  `MAX_CONNECTION_IDLE` / `MAX_CONNECTION_AGE`) just takes the channel to
+  IDLE. Upstream has no such anti-flap rule.
 - A failed connection attempt puts the channel into TRANSIENT_FAILURE, and
   it is **sticky** (gRFC A62): the channel keeps reporting
   TRANSIENT_FAILURE through the following backoff-paced attempts until one
@@ -383,9 +399,11 @@ without blocking on the network.
   `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`) with no calls on the channel, the
   connection is closed with GOAWAY and the channel goes IDLE; the next call
   reconnects without backoff. `0` disables it (and `CellularProfile()`
-  disables it, since its idle pings exist to keep the connection up). Unlike
-  upstream, the timer only runs while READY: a channel retrying in
-  TRANSIENT_FAILURE keeps retrying instead of dropping back to IDLE.
+  disables it, since its idle pings exist to keep the connection up). The
+  idle clock restarts whenever a call ends, however it ends (completed,
+  cancelled, deadline, failed). Unlike upstream, the timer only runs while
+  READY: a channel retrying in TRANSIENT_FAILURE keeps retrying instead of
+  dropping back to IDLE.
 
 ### Connection attempts and multiple addresses
 

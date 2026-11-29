@@ -23,8 +23,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -253,6 +255,14 @@ class LoopbackTlsServer {
 
   const ResolvedAddress& address() const { return addr_; }
 
+  // SNI host name sent by the latest completed handshake ("" if none),
+  // waiting up to 2 s for the server side of the handshake to finish.
+  std::string WaitForSni() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait_for(lock, std::chrono::seconds(2), [this] { return handshakes_ > 0; });
+    return last_sni_;
+  }
+
  private:
   static int AlpnSelectH2(SSL*, const unsigned char** out, unsigned char* outlen,
                           const unsigned char* in, unsigned int inlen, void*) {
@@ -285,6 +295,13 @@ class LoopbackTlsServer {
       SSL* ssl = SSL_new(ctx_);
       SSL_set_fd(ssl, c);
       if (SSL_accept(ssl) == 1) {
+        {
+          const char* sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+          std::lock_guard<std::mutex> lock(mu_);
+          last_sni_ = sni != nullptr ? sni : "";
+          ++handshakes_;
+        }
+        cv_.notify_all();
         while (!stop_.load()) {
           pollfd q{c, POLLIN, 0};
           if (SSL_pending(ssl) == 0 && poll(&q, 1, 20) <= 0) continue;
@@ -302,6 +319,10 @@ class LoopbackTlsServer {
   int fd_ = -1;
   ResolvedAddress addr_;
   std::atomic<bool> stop_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::string last_sni_;  // guarded by mu_
+  int handshakes_ = 0;    // guarded by mu_
   std::thread thread_;
 };
 
@@ -688,6 +709,39 @@ TEST_SUITE("tls_socket") {
     CHECK(sock.PeerMatchesHost("localhost"));
     CHECK(sock.PeerMatchesHost("127.0.0.1"));
     CHECK_FALSE(sock.PeerMatchesHost("unrelated-cn"));
+  }
+
+  TEST_CASE("name check: a terminal root dot names the same host") {
+    // Certificates never carry the root dot: "localhost." is verified and
+    // sent as SNI as "localhost", and passes the per-call host check.
+    const Identity id = MakeServerIdentity("unrelated-cn", "DNS:localhost");
+    SUBCASE("target host \"localhost.\"") {
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("localhost.", {server.address()}, TrustOnly(id)));
+      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      CHECK(sock.error().empty());
+      CHECK(sock.tls_name() == "localhost");
+      CHECK(server.WaitForSni() == "localhost");
+      CHECK(sock.PeerMatchesHost("localhost."));
+      CHECK(sock.PeerMatchesHost("localhost"));
+      CHECK_FALSE(sock.PeerMatchesHost("other.example."));
+    }
+    SUBCASE("SSL target name override \"localhost.\"") {
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id, "localhost.")));
+      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+      CHECK(sock.tls_name() == "localhost");
+      CHECK(server.WaitForSni() == "localhost");
+    }
+    SUBCASE("control: the dot does not make a different name match") {
+      LoopbackTlsServer server(id);
+      TlsSocket sock;
+      REQUIRE(sock.StartConnect("other.example.", {server.address()}, TrustOnly(id)));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "hostname mismatch"));
+    }
   }
 
   TEST_CASE("name check: partial wildcard SAN never matches, full wildcard does") {

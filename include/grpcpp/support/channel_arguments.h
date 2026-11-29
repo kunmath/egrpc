@@ -62,7 +62,14 @@ class ChannelArguments {
   // Upstream convenience setters for the args egrpc honors.
   void SetMaxReceiveMessageSize(int size) { SetInt(GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH, size); }
   void SetMaxSendMessageSize(int size) { SetInt(GRPC_ARG_MAX_SEND_MESSAGE_LENGTH, size); }
+  // Like upstream: prepends to an already-set primary user-agent.
   void SetUserAgentPrefix(const std::string& user_agent_prefix) {
+    if (user_agent_prefix.empty()) return;
+    const auto it = strings_.find(GRPC_ARG_PRIMARY_USER_AGENT_STRING);
+    if (it != strings_.end() && !it->second.empty()) {
+      it->second = user_agent_prefix + " " + it->second;
+      return;
+    }
     SetString(GRPC_ARG_PRIMARY_USER_AGENT_STRING, user_agent_prefix);
   }
   // TESTING ONLY upstream: verify the server certificate against `name`

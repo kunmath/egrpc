@@ -352,22 +352,21 @@ def _check_call_authorities(shim_tls_bin, c, target, channel_args, ok, denied):
         assert "local=1" in msg, msg
 
 
-def test_call_authority_may_be_original_target_with_name_override(
-    shim_tls_bin, dns_name_certs
-):
-    """Upstream SslCheckCallHost: with an SSL target name override, a per-call
-    :authority equal (raw, port included) to the security connector's target
-    name -- the channel target host, without port -- is admitted even though
-    the cert (SAN foo.test.example only) does not cover it. Anything else
-    must be covered by the cert."""
+def test_call_authority_with_name_override_only(shim_tls_bin, dns_name_certs):
+    """Upstream SslCheckCallHost with an SSL target name override and no
+    default authority: the security connector's target name is the override
+    itself (upstream makes it the default authority), so the original channel
+    target host is NOT admitted unless the cert (SAN foo.test.example only)
+    covers it."""
     c = dns_name_certs
     with RouteGuideTestServer(c.cert, c.key) as srv:
         target = "127.0.0.1:{}".format(srv.port)
         _check_call_authorities(
             shim_tls_bin, c, target,
             ["--ssl-target-name-override", "foo.test.example"],
-            ok=("127.0.0.1", "foo.test.example", "foo.test.example:443"),
-            denied=((target, "127.0.0.1"),
+            ok=("foo.test.example", "foo.test.example:443"),
+            denied=(("127.0.0.1", "127.0.0.1"),
+                    (target, "127.0.0.1"),
                     ("localhost:{}".format(srv.port), "localhost"),
                     ("bar.test.example", "bar.test.example")),
         )
@@ -382,14 +381,77 @@ def test_call_authority_target_name_is_default_authority_host_with_override(
     c = dns_name_certs
     with RouteGuideTestServer(c.cert, c.key) as srv:
         target = "127.0.0.1:{}".format(srv.port)
+        channel_args = ["--ssl-target-name-override", "foo.test.example",
+                        "--default-authority", "alias.test.example:{}".format(srv.port)]
         _check_call_authorities(
-            shim_tls_bin, c, target,
-            ["--ssl-target-name-override", "foo.test.example",
-             "--default-authority", "alias.test.example:{}".format(srv.port)],
+            shim_tls_bin, c, target, channel_args,
             ok=("alias.test.example", "foo.test.example"),
             denied=(("alias.test.example:{}".format(srv.port), "alias.test.example"),
                     ("127.0.0.1", "127.0.0.1"),
                     (target, "127.0.0.1")),
+        )
+
+        # Upstream SslCheckCallHost also checks the channel's default
+        # :authority ("alias.test.example:<port>": not the raw target name,
+        # not in the cert), so a call without set_authority fails too.
+        code, message, _, msg = _run_shim(shim_tls_bin, target, "--ca", c.cert, *channel_args)
+        assert code == _UNAUTHENTICATED, msg
+        assert 'call host "alias.test.example" does not match SSL server name' in message, msg
+        assert "local=1" in msg, msg
+
+
+def test_default_authority_is_checked_against_server_cert(shim_tls_bin, dns_name_certs):
+    """The call-host check runs on the channel default :authority as well:
+    one whose host the certificate covers works with and without an SSL
+    target name override (and with the override alone, whose name becomes
+    the default authority)."""
+    c = dns_name_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        for channel_args in (
+            ["--ssl-target-name-override", "foo.test.example",
+             "--default-authority", "foo.test.example:{}".format(srv.port)],
+            ["--ssl-target-name-override", "foo.test.example",
+             "--default-authority", "foo.test.example"],
+            ["--ssl-target-name-override", "foo.test.example"],
+            ["--default-authority", "foo.test.example:{}".format(srv.port)],
+        ):
+            code, _, out, msg = _run_shim(shim_tls_bin, target, "--ca", c.cert, *channel_args)
+            assert code == _OK, (channel_args, msg)
+            assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+
+def test_plain_channel_default_authority_passes_call_host_check(
+    shim_tls_bin, multi_san_certs
+):
+    """No override and no default authority: the default :authority is the
+    target's host:port, which the connection was verified against -- DNS
+    and IP targets alike."""
+    c = multi_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        for target in ("localhost:{}".format(srv.port), "127.0.0.1:{}".format(srv.port)):
+            code, _, out, msg = _run_shim(shim_tls_bin, target, "--ca", c.cert)
+            assert code == _OK, (target, msg)
+            assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+
+def test_trailing_root_dot_is_the_same_host(shim_tls_bin, multi_san_certs):
+    """A fully qualified name's terminal root dot names the same host: target
+    "localhost." connects to a server whose certificate covers "localhost"
+    (SNI and verification use "localhost"), its default :authority passes
+    the call-host check, and a per-call "localhost." / "alt.test.example."
+    authority is admitted. The dot does not make an uncovered host pass."""
+    c = multi_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, "localhost.:{}".format(srv.port), "--ca", c.cert)
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+        _check_call_authorities(
+            shim_tls_bin, c, "localhost:{}".format(srv.port), [],
+            ok=("localhost.", "localhost.:{}".format(srv.port), "alt.test.example."),
+            denied=(("evil.test.example.", "evil.test.example."),),
         )
 
 

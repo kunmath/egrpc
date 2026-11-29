@@ -596,11 +596,16 @@ TEST_SUITE("resilient_stream") {
     std::thread reader([&] { second = rs.Read(&m); });
     entered.get_future().wait();
     std::atomic<bool> stop_returned{false};
+    std::atomic<bool> stop_called{false};
     std::thread stopper([&] {
+      stop_called = true;  // stop() sets stopped_ first thing, under its lock
       rs.stop();
       stop_returned = true;
       CHECK(finished.load());
     });
+    // Under load the stopper may not have run at all after a fixed sleep;
+    // wait for it to reach stop() before releasing should_retry.
+    while (!stop_called.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK_FALSE(stop_returned.load());
     release.set_value();
@@ -707,6 +712,7 @@ TEST_SUITE("resilient_stream") {
     std::shared_future<void> release_f = release.get_future().share();
     std::atomic<int> calls{0};
     std::atomic<bool> ctx_cancelled_on_return{false};
+    std::atomic<grpc::ClientContext*> factory_ctx{nullptr};
     std::atomic<int> fired{0};
     auto o = FastOpts();
     o.fire_on_first_connect = true;
@@ -715,6 +721,7 @@ TEST_SUITE("resilient_stream") {
         o,
         [&](grpc::ClientContext& ctx) -> std::unique_ptr<grpc::ClientReaderInterface<std::string>> {
           ++calls;
+          factory_ctx = &ctx;
           entered.set_value();
           release_f.wait();
           auto reader = std::make_unique<FakeClientReader>(&ctx, Msgs({"a"}));
@@ -733,7 +740,13 @@ TEST_SUITE("resilient_stream") {
       rs.stop();
       stop_returned = true;
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Wait (not sleep) until stop() has cancelled the factory's context:
+    // BindCancel() reports true once TryCancel() ran. Releasing the factory
+    // earlier would let a slow stopper legitimately lose the race.
+    while (!grpc::internal::ClientContextAccess::BindCancel(factory_ctx.load(), [] {})) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK_FALSE(stop_returned.load());
     release.set_value();
     stopper.join();

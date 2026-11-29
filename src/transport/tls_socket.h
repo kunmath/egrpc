@@ -180,5 +180,10 @@ class TlsSocket {
 // Host part of an :authority value ("host", "host:port", "[v6]:port").
 std::string AuthorityHost(const std::string& authority);
 
+// A fully qualified name's terminal root dot ("localhost.") names the same
+// host; certificates never carry it, so SNI and matching drop it. A dotted IP
+// literal ("127.0.0.1.") keeps it and is treated as a DNS name, as upstream.
+std::string WithoutRootDot(std::string name);
+
 }  // namespace internal
 }  // namespace egrpc

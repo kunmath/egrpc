@@ -475,12 +475,13 @@ TEST_SUITE("shim_args") {
 
   TEST_CASE("CreateCustomChannel setup: original target name admitted per call under override") {
     {
-      // Override only: the channel target host (no port).
+      // Override only: upstream's default authority is the override, so the
+      // security connector target name is the override's host.
       grpc::ChannelArguments args;
       args.SetSslTargetNameOverride("foo.test.example:8443");
       egrpc::internal::ShimChannelSetup setup;
       REQUIRE(Setup(args, &setup).ok());
-      CHECK(setup.options.ssl_override_target_name == "127.0.0.1");
+      CHECK(setup.options.ssl_override_target_name == "foo.test.example");
     }
     {
       // Override + default authority: the default authority's host.
@@ -544,6 +545,43 @@ TEST_SUITE("shim_args") {
     egrpc::internal::ShimChannelSetup setup;
     REQUIRE(Setup(args, &setup).ok());
     CHECK(setup.options.user_agent_prefix == "raw-key/2.0");
+  }
+
+  TEST_CASE("ChannelArguments SetUserAgentPrefix prepends to an existing user-agent") {
+    const auto user_agent = [](const grpc::ChannelArguments& a) {
+      const auto& s = a.egrpc_strings();
+      const auto it = s.find(GRPC_ARG_PRIMARY_USER_AGENT_STRING);
+      return it == s.end() ? std::string("<unset>") : it->second;
+    };
+    SUBCASE("prefix, then another prefix") {
+      grpc::ChannelArguments args;
+      args.SetUserAgentPrefix("old/1.0");
+      args.SetUserAgentPrefix("new/2.0");
+      CHECK(user_agent(args) == "new/2.0 old/1.0");
+    }
+    SUBCASE("raw key, then a prefix") {
+      grpc::ChannelArguments args;
+      args.SetString(GRPC_ARG_PRIMARY_USER_AGENT_STRING, "raw/1.0");
+      args.SetUserAgentPrefix("app/3");
+      CHECK(user_agent(args) == "app/3 raw/1.0");
+      egrpc::internal::ShimChannelSetup setup;
+      REQUIRE(Setup(args, &setup).ok());
+      CHECK(setup.options.user_agent_prefix == "app/3 raw/1.0");
+    }
+    SUBCASE("an empty prefix is a no-op") {
+      grpc::ChannelArguments args;
+      args.SetUserAgentPrefix("");
+      CHECK(user_agent(args) == "<unset>");
+      args.SetUserAgentPrefix("old/1.0");
+      args.SetUserAgentPrefix("");
+      CHECK(user_agent(args) == "old/1.0");
+    }
+    SUBCASE("an existing empty user-agent is replaced, not prefixed") {
+      grpc::ChannelArguments args;
+      args.SetString(GRPC_ARG_PRIMARY_USER_AGENT_STRING, "");
+      args.SetUserAgentPrefix("app/3");
+      CHECK(user_agent(args) == "app/3");
+    }
   }
 
   TEST_CASE("CreateCustomChannel setup: GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS") {

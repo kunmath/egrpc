@@ -187,8 +187,10 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
     // SNI / certificate verification take a bare host name: drop any
     // ":port" and IPv6 brackets.
     tls.server_name_override = AuthorityHost(*name_override);
+    // Upstream's security connector target name: the default authority's
+    // host, which (without GRPC_ARG_DEFAULT_AUTHORITY) is the override itself.
     options.ssl_override_target_name =
-        (authority != nullptr && !authority->empty()) ? AuthorityHost(*authority) : out->host;
+        AuthorityHost((authority != nullptr && !authority->empty()) ? *authority : *name_override);
   } else if (authority != nullptr && !authority->empty()) {
     // Upstream builds the security connector from the default authority, so
     // it is also the SNI / certificate name unless an override is given.

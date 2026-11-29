@@ -445,6 +445,7 @@ void ChannelImpl::TerminateCallById(uint64_t call_id, StatusCode code, const cha
       }
       auto completion = std::move(it->completion);
       pending_calls_.erase(it);
+      last_call_activity_ = steady_clock::now();
       CloseCompletionLocal(completion, code, message);
       return;
     }
@@ -454,6 +455,7 @@ void ChannelImpl::TerminateCallById(uint64_t call_id, StatusCode code, const cha
   if (active_it != active_calls_.end()) {
     std::unique_ptr<CallState> call = std::move(active_it->second);
     active_calls_.erase(active_it);
+    last_call_activity_ = steady_clock::now();
     if (!timer_already_fired && call->deadline_timer() != 0) {
       loop_.CancelTimer(call->deadline_timer());
     }
@@ -735,8 +737,9 @@ void ChannelImpl::StartSession() {
         preferred_address_ = attempt_addresses_[connected_address_index_];
       }
       last_call_activity_ = steady_clock::now();
+      ready_at_ = last_call_activity_;
       ArmIdleTimer();
-      backoff_.OnReady(steady_clock::now());
+      backoff_.OnReady(ready_at_);
     }
     SchedulePumpPendingCalls();
   };
@@ -856,6 +859,7 @@ void ChannelImpl::ProcessPendingProtocolResets() {
     if (it == active_calls_.end()) continue;
     std::unique_ptr<CallState> call = std::move(it->second);
     active_calls_.erase(it);
+    last_call_activity_ = steady_clock::now();
     if (call->deadline_timer() != 0) loop_.CancelTimer(call->deadline_timer());
     const int32_t sid = call->stream_id();
     if (h2_ != nullptr && sid > 0) {
@@ -1007,16 +1011,18 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
     timeout = std::chrono::duration_cast<std::chrono::nanoseconds>(*pc.deadline - now);
   }
 
-  // Upstream check_call_host: a per-call :authority must be covered by the
-  // server certificate this connection verified.
-  if (!pc.authority.empty()) {
-    const std::string call_host = AuthorityHost(pc.authority);
-    // Upstream SslCheckCallHost also admits the security connector's target
-    // name (compared against the raw :authority) when an SSL target name
-    // override is configured.
+  // Upstream SslCheckCallHost runs on every call's :authority (per-call or
+  // channel default): its host must be covered by the server certificate
+  // this connection verified.
+  {
+    const std::string& call_authority = !pc.authority.empty() ? pc.authority : authority_;
+    const std::string call_host = AuthorityHost(call_authority);
+    // It also admits the security connector's target name (compared against
+    // the raw :authority) when an SSL target name override is configured.
     const bool original_target = !options_.ssl_override_target_name.empty() &&
-                                 pc.authority == options_.ssl_override_target_name;
-    if (call_host != sock_->tls_name() && !original_target && !sock_->PeerMatchesHost(call_host)) {
+                                 call_authority == options_.ssl_override_target_name;
+    if (WithoutRootDot(call_host) != sock_->tls_name() && !original_target &&
+        !sock_->PeerMatchesHost(call_host)) {
       cancel_pending_timer();
       CloseCompletionLocal(pc.completion, StatusCode::kUnauthenticated,
                            "call host \"" + call_host + "\" does not match SSL server name");
@@ -1318,11 +1324,18 @@ void ChannelImpl::EnterTransientFailure(std::string detail) {
   // once without backoff; only a failed attempt enters TRANSIENT_FAILURE.
   //
   // Exception (anti-flap): a connection that never carried a stream and
-  // was READY for less than ready_stability_threshold (e.g. a server that
-  // sends SETTINGS then GOAWAY every time) counts as a failed attempt.
-  const bool lost_ready_connection =
-      state_ == ConnectivityState::kReady &&
-      (connection_carried_call_ || backoff_.CheckAndResetIfStable(steady_clock::now()));
+  // was lost almost immediately after READY (e.g. a server that sends
+  // SETTINGS then GOAWAY every time) counts as a failed attempt. The window is short (max(initial
+  // backoff, 1 s), at most the stability threshold) so a healthy server that closes idle
+  // connections — e.g. MAX_CONNECTION_IDLE / MAX_CONNECTION_AGE — still just takes the channel to
+  // IDLE, as upstream.
+  const auto lost_at = steady_clock::now();
+  const milliseconds flap_window =
+      std::min(options_.ready_stability_threshold,
+               std::max(options_.initial_reconnect_backoff, milliseconds(1000)));
+  const bool unproductive_flap = state_ == ConnectivityState::kReady && !connection_carried_call_ &&
+                                 lost_at - ready_at_ < flap_window;
+  const bool lost_ready_connection = state_ == ConnectivityState::kReady && !unproductive_flap;
   SetState(lost_ready_connection ? ConnectivityState::kIdle : ConnectivityState::kTransientFailure);
   last_failure_detail_ = std::move(detail);
 

@@ -17,6 +17,7 @@
 //       [--payload-bytes N] [--permit-without-calls 0|1]
 //       [--wait-for-ready 0|1] [--gap-ms N] [--paths P1,P2,...]
 //       [--request-bytes N] [--post-wait-ms N] [--idle-timeout-ms N]
+//       [--calls N]
 //
 // MODE: reconnect_after_drop | reconnect_after_restart |
 //       wait_for_ready_matrix | wait_for_ready_late_server |
@@ -29,7 +30,8 @@
 //       shutdown_graceful_goaway | call_loop | unary_paths |
 //       multi_addr_prefers_last | multi_addr_once | sticky_tf |
 //       reset_backoff | idle_timeout | preferred_needs_settings |
-//       reset_while_ready
+//       reset_while_ready | ready_drop_idle | idle_after_cancel |
+//       idle_after_deadline
 //
 // Output: line-buffered KEY=VALUE lines on stdout (status codes are numeric
 // gRPC codes, origins are "local" / "server"), ending with DONE=1. Exit 0 when
@@ -109,6 +111,7 @@ struct Args {
   size_t request_bytes = 0;                // unary_paths: 0 = plain Point request
   int post_wait_ms = 0;                    // keepalive_*: idle after call 2
   int idle_timeout_ms = -1;                // ChannelOptions::client_idle_timeout; -1 = default
+  int calls = 4;                           // ready_drop_idle: fail-fast calls after the idle wait
 };
 
 int64_t MsBetween(Clock::time_point from, Clock::time_point to) {
@@ -287,6 +290,88 @@ class Waiter {
   std::thread thread_;  // last: started after the other members exist
 };
 
+// Client-side start time of every connect attempt, for backoff pacing checks
+// (server accept timestamps carry connect + server scheduling skew that
+// sanitizer builds inflate). Two upper bounds on attempt k's start are kept:
+// the k-th call of the resolver hook (every attempt re-resolves first thing;
+// the k-th resolution belongs to attempt k or a later one) and when a 0.25 ms
+// poller saw connect_attempts() reach k. Both are >= the true start, so their
+// minimum is the tighter estimate.
+class AttemptClock {
+ public:
+  AttemptClock() : state_(std::make_shared<State>()) {}
+  ~AttemptClock() { Stop(); }
+  AttemptClock(const AttemptClock&) = delete;
+  AttemptClock& operator=(const AttemptClock&) = delete;
+
+  // Install as ChannelOptions::resolve_fn (wraps the real blocking resolver).
+  // Owns its state: resolver helper threads may outlive this object.
+  egrpc::internal::DnsResolver::ResolveFn Resolver() const {
+    return [state = state_](const std::string& host, uint16_t port) {
+      {
+        std::lock_guard<std::mutex> lock(state->mu);
+        state->resolved.push_back(Clock::now());
+      }
+      return egrpc::internal::ResolveBlocking(host, port);
+    };
+  }
+
+  // Starts the poller; Stop() before the channel is shut down.
+  void Watch(const ChannelImpl& ch) {
+    poller_ = std::thread([this, &ch] {
+      uint64_t seen = 0;
+      while (!stop_.load()) {
+        const uint64_t n = ch.connect_attempts();
+        if (n > seen) {
+          const auto now = Clock::now();
+          for (; seen < n; ++seen) polled_.push_back(now);
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(250));
+      }
+    });
+  }
+
+  void Stop() {
+    stop_.store(true);
+    if (poller_.joinable()) poller_.join();
+  }
+
+  // Valid after Stop(): attempt start times in ms since `origin`.
+  std::string Joined(Clock::time_point origin) const {
+    std::vector<Clock::time_point> resolved;
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      resolved = state_->resolved;
+    }
+    std::string out;
+    const size_t n = std::max(resolved.size(), polled_.size());
+    for (size_t i = 0; i < n; ++i) {
+      Clock::time_point t;
+      if (i < resolved.size() && i < polled_.size()) {
+        t = std::min(resolved[i], polled_[i]);
+      } else {
+        t = i < resolved.size() ? resolved[i] : polled_[i];
+      }
+      const double ms = std::chrono::duration<double, std::milli>(t - origin).count();
+      char buf[32];
+      std::snprintf(buf, sizeof(buf), "%.2f", ms);
+      if (!out.empty()) out += ",";
+      out += buf;
+    }
+    return out.empty() ? "-" : out;
+  }
+
+ private:
+  struct State {
+    std::mutex mu;
+    std::vector<Clock::time_point> resolved;
+  };
+  std::shared_ptr<State> state_;
+  std::atomic<bool> stop_{false};
+  std::vector<Clock::time_point> polled_;  // poller thread only until Stop()
+  std::thread poller_;
+};
+
 // --- Reconnect / wait-for-ready ---------------------------------------------
 
 int RunReconnectAfterDrop(const Args& a) {
@@ -432,11 +517,18 @@ int RunShimWaitForReadyReconnect(const Args& a) {
 // Triggers the first connect, then lets the background reconnect loop run
 // for --wait-ms; pytest inspects the server's per-connection timestamps.
 int RunBackoffObserve(const Args& a) {
-  auto ch = MakeChannel(a, MakeOptions(a));
+  AttemptClock attempts;
+  ChannelOptions opts = MakeOptions(a);
+  opts.resolve_fn = attempts.Resolver();
+  auto ch = MakeChannel(a, std::move(opts));
+  const auto t0 = Clock::now();
+  attempts.Watch(*ch);
   const auto r = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
   std::printf("CALL1_STATUS=%d\n", Code(r));
   std::this_thread::sleep_for(milliseconds(a.wait_ms));
+  attempts.Stop();
   std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  std::printf("ATTEMPT_STARTS_MS=%s\n", attempts.Joined(t0).c_str());
   const auto t = Clock::now();
   ch->Shutdown();
   std::printf("SHUTDOWN_MS=%lld\n", static_cast<long long>(MsSince(t)));
@@ -1017,7 +1109,11 @@ int RunShutdownGracefulGoaway(const Args& a) {
 // Issues unary GetFeature calls back to back (fail-fast unless
 // --wait-for-ready 1, each with --deadline-ms, --gap-ms apart) for --wait-ms.
 int RunCallLoop(const Args& a) {
-  auto ch = MakeChannel(a, MakeOptions(a));
+  AttemptClock attempts;
+  ChannelOptions opts = MakeOptions(a);
+  opts.resolve_fn = attempts.Resolver();
+  auto ch = MakeChannel(a, std::move(opts));
+  attempts.Watch(*ch);
   const auto t0 = Clock::now();
   int calls = 0;
   int ok = 0;
@@ -1026,7 +1122,8 @@ int RunCallLoop(const Args& a) {
   int first_failure_code = -1;
   int64_t first_failure_ms = -1;
   int64_t max_call_ms = 0;
-  while (MsSince(t0) < a.wait_ms) {
+  // At least one call, however short --wait-ms is.
+  do {
     const auto tc = Clock::now();
     const auto r = Unary(*ch, a.deadline_ms, a.wait_for_ready);
     max_call_ms = std::max(max_call_ms, MsSince(tc));
@@ -1042,7 +1139,7 @@ int RunCallLoop(const Args& a) {
       ++failures;
     }
     if (a.gap_ms > 0) std::this_thread::sleep_for(milliseconds(a.gap_ms));
-  }
+  } while (MsSince(t0) < a.wait_ms);
   std::printf("CALLS=%d\n", calls);
   std::printf("OK_CALLS=%d\n", ok);
   std::printf("FAILURES=%d\n", failures);
@@ -1051,7 +1148,9 @@ int RunCallLoop(const Args& a) {
   std::printf("FIRST_FAILURE_MESSAGE=%s\n", first_failure.c_str());
   std::printf("MAX_CALL_MS=%lld\n", static_cast<long long>(max_call_ms));
   std::printf("STATE_AT_END=%s\n", StateName(ch->state()));
+  attempts.Stop();
   std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  std::printf("ATTEMPT_STARTS_MS=%s\n", attempts.Joined(t0).c_str());
   ch->Shutdown();
   return 0;
 }
@@ -1415,6 +1514,93 @@ int RunResetWhileReady(const Args& a) {
   return 0;
 }
 
+// A healthy server that closes every connection --hold after SETTINGS
+// (h2_test_server "flap_ready_drop"), longer than the anti-flap window.
+// RequestConnect(), then --wait-ms idle: losing the unused READY connection
+// must take the channel to IDLE (not TRANSIENT_FAILURE) and nothing may
+// reconnect until a call needs it. Then --calls fail-fast calls, each
+// --gap-ms after the previous one and once its connection is gone.
+int RunReadyDropIdle(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  StateRecorder recorder(*ch);
+  ch->RequestConnect();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("READY=%d\n", ready ? 1 : 0);
+  const auto t_ready = Clock::now();
+  const bool lost =
+      PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; });
+  std::printf("CONNECTION_LOST=%d\n", lost ? 1 : 0);
+  std::printf("LOST_AFTER_MS=%lld\n", static_cast<long long>(MsSince(t_ready)));
+  std::printf("STATE_AFTER_LOSS=%s\n", StateName(ch->state()));
+  std::this_thread::sleep_for(milliseconds(a.wait_ms));
+  std::printf("STATE_AFTER_IDLE_WAIT=%s\n", StateName(ch->state()));
+  std::printf("CONNECT_ATTEMPTS_WHILE_IDLE=%llu\n",
+              static_cast<unsigned long long>(ch->connect_attempts()));
+  int ok = 0;
+  std::string statuses;
+  for (int i = 0; i < a.calls; ++i) {
+    if (i > 0) {
+      std::this_thread::sleep_for(milliseconds(a.gap_ms));
+      PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; });
+    }
+    const auto r = Unary(*ch, a.deadline_ms, /*wait_for_ready=*/false);
+    if (r.code == StatusCode::kOk) ++ok;
+    if (!statuses.empty()) statuses += ",";
+    statuses += std::to_string(Code(r));
+  }
+  std::printf("CALLS=%d\n", a.calls);
+  std::printf("OK_CALLS=%d\n", ok);
+  std::printf("CALL_STATUSES=%s\n", statuses.c_str());
+  PollUntil([&] { return ch->state() != ChannelImpl::ConnectivityState::kReady; });
+  std::printf("STATE_AT_END=%s\n", StateName(ch->state()));
+  recorder.Stop();
+  std::printf("STATES=%s\n", recorder.Joined().c_str());
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+// The client idle clock restarts when a call is removed locally. With
+// --idle-timeout-ms, RequestConnect(); once READY, start a call the server
+// never answers ("stall_after_headers") and remove it --cancel-after-ms
+// later: by TryCancel (idle_after_cancel) or by its own local deadline
+// (idle_after_deadline). The idle close must come a full idle timeout after
+// the removal, not one idle timeout after READY / the call's start.
+int RunIdleAfterCallRemoval(const Args& a, bool by_deadline) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  ch->RequestConnect();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("READY=%d\n", ready ? 1 : 0);
+  const auto t_ready = Clock::now();
+  auto h = ch->StartCall(CallMode::kUnary, kGetFeature, PointBytes(), {},
+                         DeadlineIn(by_deadline ? a.cancel_after_ms : 10000),
+                         /*preallocated_id=*/0, /*prebound_completion=*/nullptr,
+                         /*wait_for_ready=*/false);
+  if (!by_deadline) {
+    std::this_thread::sleep_until(t_ready + milliseconds(a.cancel_after_ms));
+    ch->CancelCall(h.completion);
+  }
+  const auto& r = h.completion->Wait();
+  const auto t_removed = Clock::now();
+  std::printf("CALL_STATUS=%d\n", Code(r));
+  std::printf("CALL_ORIGIN=%s\n", OriginName(r.origin));
+  std::printf("REMOVED_AFTER_READY_MS=%lld\n", static_cast<long long>(MsSince(t_ready)));
+  std::printf("STATE_AT_REMOVAL=%s\n", StateName(ch->state()));
+  const bool went_idle =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kIdle; });
+  std::printf("WENT_IDLE=%d\n", went_idle ? 1 : 0);
+  std::printf("IDLE_AFTER_REMOVAL_MS=%lld\n", static_cast<long long>(MsSince(t_removed)));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
+int RunIdleAfterCancel(const Args& a) { return RunIdleAfterCallRemoval(a, /*by_deadline=*/false); }
+
+int RunIdleAfterDeadline(const Args& a) { return RunIdleAfterCallRemoval(a, /*by_deadline=*/true); }
+
 bool ParseArgs(int argc, char** argv, Args* a) {
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
@@ -1481,6 +1667,8 @@ bool ParseArgs(int argc, char** argv, Args* a) {
       a->post_wait_ms = std::atoi(v);
     } else if (flag == "--idle-timeout-ms") {
       a->idle_timeout_ms = std::atoi(v);
+    } else if (flag == "--calls") {
+      a->calls = std::atoi(v);
     } else if (flag == "--request-bytes") {
       a->request_bytes = static_cast<size_t>(std::strtoull(v, nullptr, 10));
     } else {
@@ -1530,6 +1718,9 @@ int main(int argc, char** argv) {
       {"idle_timeout", RunIdleTimeout},
       {"preferred_needs_settings", RunPreferredNeedsSettings},
       {"reset_while_ready", RunResetWhileReady},
+      {"ready_drop_idle", RunReadyDropIdle},
+      {"idle_after_cancel", RunIdleAfterCancel},
+      {"idle_after_deadline", RunIdleAfterDeadline},
   };
   for (const auto& m : kModes) {
     if (a.mode == m.first) {

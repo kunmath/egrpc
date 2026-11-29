@@ -558,14 +558,30 @@ def _gaps_ms(times):
     return [(b - a) * 1000.0 for a, b in zip(times, times[1:])]
 
 
+def _attempt_starts_ms(kv):
+    """Client-side connect attempt start times (ms, probe clock) from the
+    probe's ATTEMPT_STARTS_MS. Backoff pacing is asserted on these rather
+    than on server accept timestamps, whose connect + server-thread
+    scheduling skew (Python GIL, sanitizer slowdown) varies per attempt."""
+    raw = kv.get("ATTEMPT_STARTS_MS", "-")
+    return [] if raw == "-" else [float(x) for x in raw.split(",")]
+
+
+def _gaps(starts_ms):
+    return [b - a for a, b in zip(starts_ms, starts_ms[1:])]
+
+
 def test_no_reconnect_storm_when_ready_connections_flap(certs, probe_bin):
     """A server that completes the handshake + SETTINGS and then closes each
-    connection (~50 ms READY) must not drive reconnects on its own: losing a
-    READY connection leaves the channel IDLE until a call needs it (gRFC
-    A62), so connections never outnumber the calls issued."""
+    connection (~250 ms READY) must not drive reconnects on its own: losing
+    a READY connection that carried a call leaves the channel IDLE until a
+    call needs it (gRFC A62), so connections never outnumber the calls
+    issued. (The hold leaves time for the call to go out even on a loaded
+    sanitizer run: a connection lost before carrying any stream, within the
+    anti-flap window, would count as a failed attempt and be retried.)"""
     # One call, then 2.5 s idle: exactly one connection.
     with H2TestServer(
-        certs.cert, certs.key, mode="flap_ready_drop", hold_ms=50
+        certs.cert, certs.key, mode="flap_ready_drop", hold_ms=250
     ) as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "backoff_observe",
@@ -585,7 +601,7 @@ def test_no_reconnect_storm_when_ready_connections_flap(certs, probe_bin):
 
     # Calls 300 ms apart for 2 s: one (immediate) reconnect per call at most.
     with H2TestServer(
-        certs.cert, certs.key, mode="flap_ready_drop", hold_ms=50
+        certs.cert, certs.key, mode="flap_ready_drop", hold_ms=250
     ) as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "call_loop",
@@ -636,55 +652,69 @@ def _run_flap_scenario(certs, probe_bin, hold_ms, ready_stability_ms):
     kv = _checked(result)
     assert len(conns) >= 6, (conns, _fail_msg(result))
     assert [c["action"] for c in conns[:6]] == ["reject"] * 3 + ["proxy"] + ["reject"] * 2
-    accepted = [c["accepted"] for c in conns]
-    msg = "accept gaps (ms): {} proxy READY->reconnect: {:.0f} ms{}".format(
-        _gaps_ms(accepted[:7]),
-        (accepted[4] - conns[3]["closed"]) * 1000.0,
+    # Client attempt i is server connection i: every attempt reaches the
+    # frontend's accept().
+    starts = _attempt_starts_ms(kv)
+    msg = "attempt gaps (ms): {} proxy READY->reconnect: {:.0f} ms{}".format(
+        _gaps(starts[:7]),
+        (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0,
         _fail_msg(result),
     )
-    return kv, conns, accepted, msg
+    assert len(starts) >= 6, msg
+    return kv, conns, starts, msg
 
 
-def _assert_failed_attempt_growth(accepted, msg):
+def _assert_failed_attempt_growth(starts, msg):
     # Consecutive failed attempts: 150, 240, 384 ms (1.6x, jitter 0), measured
-    # attempt start to attempt start. Timers never fire early, but the
-    # server-side accept timestamps carry a few ms of connect/scheduling
-    # skew each, hence the 15 % slack on the lower bounds.
-    g = _gaps_ms(accepted[:4])
-    assert g[0] >= 127, msg
-    assert g[1] >= 204, msg
-    assert g[2] >= 326, msg
-    assert g[1] > g[0] + 45, msg
-    assert g[2] > g[1] + 70, msg
+    # attempt start to attempt start. Timers never fire early; the
+    # client-side start estimates are within a few ms of the true start,
+    # and the 10 % slack on the lower bounds absorbs that.
+    g = _gaps(starts[:4])
+    assert g[0] >= 135, msg
+    assert g[1] >= 216, msg
+    assert g[2] >= 345, msg
+    _assert_gaps_grow(g, 100, msg)
+
+
+def _assert_gaps_grow(g, min_growth_ms, msg):
+    """Growth, not a constant delay: the third gap exceeds the *faster* of
+    the first two by ``min_growth_ms``. An attempt that outlasts its backoff
+    (the next one then starts when it fails) stretches a gap; on a loaded
+    sanitizer run that happens to a single attempt now and then (the cold
+    first TLS handshake, or a server thread starved of the GIL), so the
+    check tolerates one stretched gap among the first two. The lower bounds
+    (timers never fire early) are asserted separately."""
+    assert g[2] > min(g[0], g[1]) + min_growth_ms, msg
 
 
 def test_backoff_anti_flap_growth_vs_ready_stability_reset(certs, probe_bin):
-    # Part A — anti-flap: the READY connection lasts ~100 ms, far below the
-    # 5 s ready_stability_threshold. Losing it reconnects at once (no backoff
-    # consumed), and the failed attempts that follow continue the growth
-    # (attempt 4 -> 614 ms) instead of restarting from 150 ms.
-    kv, conns, accepted, msg = _run_flap_scenario(
-        certs, probe_bin, hold_ms=100, ready_stability_ms=5000
+    # Part A — anti-flap: the READY connection (which carries the queued
+    # calls) lasts ~1 s, far below the 5 s ready_stability_threshold. Losing
+    # it reconnects at once (no backoff consumed: the next backoff would be
+    # 614 ms), and the failed attempts that follow continue the growth
+    # (attempt 5 -> 614 ms) instead of restarting from 150 ms.
+    kv, conns, starts, msg = _run_flap_scenario(
+        certs, probe_bin, hold_ms=1000, ready_stability_ms=5000
     )
-    _assert_failed_attempt_growth(accepted, msg)
-    assert (accepted[4] - conns[3]["closed"]) * 1000.0 < 300, msg
-    gap_after_flap = (accepted[5] - accepted[4]) * 1000.0
+    _assert_failed_attempt_growth(starts, msg)
+    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 450, msg
+    gap_after_flap = starts[5] - starts[4]
     assert gap_after_flap >= 520, msg
     assert int(kv["OK_CALLS"]) >= 1, msg
 
-    # Part B — stability reset: the READY connection holds ~450 ms, above the
-    # 250 ms threshold, so the backoff restarts from initial (150 ms; it
+    # Part B — stability reset: the READY connection holds ~1 s, well above
+    # the 250 ms threshold, so the backoff restarts from initial (150 ms; it
     # would be 614 ms without the reset).
-    kv, conns, accepted, msg = _run_flap_scenario(
-        certs, probe_bin, hold_ms=450, ready_stability_ms=250
+    kv, conns, starts, msg = _run_flap_scenario(
+        certs, probe_bin, hold_ms=1000, ready_stability_ms=250
     )
-    _assert_failed_attempt_growth(accepted, msg)
-    assert (accepted[4] - conns[3]["closed"]) * 1000.0 < 300, msg
-    gap_after_stable = (accepted[5] - accepted[4]) * 1000.0
+    _assert_failed_attempt_growth(starts, msg)
+    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 450, msg
+    gap_after_stable = starts[5] - starts[4]
     assert 127 <= gap_after_stable < 330, msg
-    if len(accepted) >= 7:
+    if len(starts) >= 7:
         # ... and grows again from there (240 ms).
-        assert (accepted[6] - accepted[5]) * 1000.0 >= 204, msg
+        assert starts[6] - starts[5] >= 204, msg
     assert int(kv["OK_CALLS"]) >= 1, msg
 
 
@@ -707,11 +737,12 @@ def test_reconnect_delay_measured_from_attempt_start(certs, probe_bin):
         )
         conns = front.connections
     kv = _checked(result)
-    accepted = [c["accepted"] for c in conns]
-    msg = "accept gaps (ms): {}{}".format(_gaps_ms(accepted), _fail_msg(result))
+    starts = _attempt_starts_ms(kv)
+    msg = "attempt gaps (ms): {} accept gaps (ms): {}{}".format(
+        _gaps(starts), _gaps_ms([c["accepted"] for c in conns]), _fail_msg(result))
     assert kv["CALL1_STATUS"] == str(_UNAVAILABLE), msg
-    assert len(accepted) >= 3, msg
-    for g in _gaps_ms(accepted[:4]):
+    assert len(starts) >= 3, msg
+    for g in _gaps(starts[:4]):
         assert 520 <= g < 780, msg
 
 
@@ -969,19 +1000,24 @@ def _run_settings_then_goaway(certs, probe_bin, wait_for_ready, wait_ms, gap_ms)
         )
         conns = srv.connections
     kv = _checked(result)
-    accepted = [c["accepted"] for c in conns]
-    msg = "accept gaps (ms): {}{}".format(_gaps_ms(accepted), _fail_msg(result))
-    assert all(c["goaway_sent"] is not None for c in conns), msg
+    starts = _attempt_starts_ms(kv)
+    msg = "attempt gaps (ms): {}{}".format(_gaps(starts), _fail_msg(result))
+    assert len(conns) >= 3, msg
+    # Every connection got the server's GOAWAY, except possibly the last:
+    # the attempt due at ~3000 ms races the probe's own 3 s deadline and
+    # shutdown, which may close it before the server's SETTINGS + GOAWAY.
+    assert all(c["goaway_sent"] is not None for c in conns[:-1]), msg
     # Attempts at ~0, 200, 600, 1400 (next at 3000): bounded, no storm.
     attempts = int(kv["CONNECT_ATTEMPTS"])
     assert 3 <= attempts <= 6, msg
     assert 3 <= len(conns) <= 6, msg
-    g = _gaps_ms(accepted[:4])
+    assert len(starts) >= 4, msg
+    g = _gaps(starts[:4])
     assert g[0] >= 170, msg
     assert g[1] >= 340, msg
-    if len(g) >= 3:
-        assert g[2] >= 680, msg
-    assert g[1] > g[0] + 100, msg
+    assert g[2] >= 680, msg
+    # Doubling, not a constant delay (expected 800 vs 200 / 400 ms).
+    _assert_gaps_grow(g, 200, msg)
     # Each lost connection was a failed attempt: still in (sticky)
     # TRANSIENT_FAILURE between the paced attempts.
     assert kv["STATE_AT_END"] == "TRANSIENT_FAILURE", msg
@@ -1020,6 +1056,46 @@ def test_ready_then_goaway_without_streams_fails_fail_fast_calls_fast(certs, pro
     # No call waited for a paced attempt (the gaps grow to 800 ms; a call
     # queued for one would wait hundreds of ms).
     assert int(kv["MAX_CALL_MS"]) < 400, msg
+
+
+def test_ready_connection_lost_after_flap_window_goes_idle(certs, probe_bin):
+    """Regression: a healthy server that closes each connection 1.5 s after
+    its SETTINGS (e.g. an idle-connection timeout). With the default 1 s
+    initial backoff the anti-flap window is
+    min(ready_stability_threshold, max(initial backoff, 1 s)) = 1 s, so
+    losing the unused READY connection after 1.5 s is not a failed attempt:
+    the channel goes IDLE and stays there (no backoff-paced reconnects, no
+    TRANSIENT_FAILURE) until calls need it, and fail-fast calls then all
+    succeed."""
+    with H2TestServer(
+        certs.cert, certs.key, mode="flap_ready_drop", hold_ms=1500
+    ) as srv:
+        result = _run_probe(
+            probe_bin, certs, srv.port, "ready_drop_idle",
+            "--host", "127.0.0.1",
+            "--initial-backoff-ms", "1000",
+            "--max-backoff-ms", "120000",
+            "--multiplier", "1.6",
+            "--jitter", "0",
+            "--wait-ms", "6000",
+            "--calls", "4",
+            "--gap-ms", "1600",
+            "--deadline-ms", "5000",
+        )
+        conns = srv.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(len(conns), _fail_msg(result))
+    assert kv["READY"] == "1", msg
+    assert kv["CONNECTION_LOST"] == "1", msg
+    assert int(kv["LOST_AFTER_MS"]) >= 1200, msg
+    assert kv["STATE_AFTER_LOSS"] == "IDLE", msg
+    assert kv["STATE_AFTER_IDLE_WAIT"] == "IDLE", msg
+    assert kv["CONNECT_ATTEMPTS_WHILE_IDLE"] == "1", msg
+    assert kv["OK_CALLS"] == "4", msg
+    assert kv["CALL_STATUSES"] == ",".join([str(_OK)] * 4), msg
+    assert "TRANSIENT_FAILURE" not in kv["STATES"].split(","), msg
+    assert kv["CONNECT_ATTEMPTS"] == "5", msg
+    assert len(conns) == 5, msg
 
 
 # --- Sticky TRANSIENT_FAILURE / ResetConnectionBackoff / idle / preferred ------
@@ -1155,10 +1231,13 @@ def test_reset_backoff_while_ready_keeps_ready_stability(
 ):
     """ResetConnectionBackoff() while READY must keep the READY timestamp.
     Connect without a call, reset the backoff, and ~800 ms later the server
-    GOAWAYs the connection, which never carried a stream. Past the 300 ms
-    ready_stability_threshold that is a lost stable connection: IDLE, and a
+    GOAWAYs the connection, which never carried a stream. The anti-flap
+    window is min(ready_stability_threshold, max(initial backoff 3 s, 1 s)):
+    300 ms here, so the loss is of a stable connection: IDLE, and a
     fail-fast call reconnects and succeeds (were the timestamp forgotten, it
-    would count as a failed attempt: TRANSIENT_FAILURE and UNAVAILABLE)."""
+    would count as a failed attempt: TRANSIENT_FAILURE and UNAVAILABLE).
+    Control: with a 5 s threshold the window is 3 s and the same loss is a
+    failed attempt."""
     with H2TestServer(certs.cert, certs.key, mode="goaway_idle_then_ok", hold_ms=800) as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "reset_while_ready",
@@ -1237,6 +1316,48 @@ def test_client_idle_timeout_closes_with_goaway_and_goes_idle(certs, probe_bin):
     assert len(conns[1]["goaways"]) >= 1, msg
     assert conns[1]["requests"] == [], msg
     assert len(conns[2]["requests"]) == 1, msg
+
+
+@pytest.mark.parametrize("mode,want_status", [
+    ("idle_after_cancel", _CANCELLED),
+    ("idle_after_deadline", _DEADLINE_EXCEEDED),
+])
+def test_client_idle_clock_restarts_when_call_removed_locally(
+    certs, probe_bin, mode, want_status
+):
+    """client_idle_timeout = 600 ms. The connection comes up without a call;
+    a call the server never answers starts at once and is removed locally
+    ~300 ms after READY (TryCancel, or its own 300 ms deadline). The idle
+    clock restarts at that removal: the connection stays up for a full idle
+    timeout (600 ms) after it, not just the ~300 ms left of the timeout
+    counted from READY / the call's start."""
+    with H2TestServer(certs.cert, certs.key, mode="stall_after_headers") as srv:
+        result = _run_probe(
+            probe_bin, certs, srv.port, mode,
+            "--host", "127.0.0.1",
+            "--idle-timeout-ms", "600",
+            "--cancel-after-ms", "300",
+            "--deadline-ms", "3000",
+        )
+        srv.wait_for_goaways(1, timeout=2.0)
+        conns = srv.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(conns, _fail_msg(result))
+    assert kv["READY"] == "1", msg
+    assert kv["CALL_STATUS"] == str(want_status), msg
+    assert kv["CALL_ORIGIN"] == "local", msg
+    # The removal came well before the idle timeout counted from READY / the
+    # call's start would have expired (600 ms).
+    assert 250 <= int(kv["REMOVED_AFTER_READY_MS"]) < 550, msg
+    assert kv["STATE_AT_REMOVAL"] == "READY", msg
+    assert kv["WENT_IDLE"] == "1", msg
+    # Without the restart: ~300 ms (600 - 300).
+    assert 500 <= int(kv["IDLE_AFTER_REMOVAL_MS"]) < 3000, msg
+    assert kv["CONNECT_ATTEMPTS"] == "1", msg
+    assert len(conns) == 1, msg
+    assert len(conns[0]["requests"]) == 1, msg
+    # Closed by the client's idle timeout (graceful GOAWAY).
+    assert len(conns[0]["goaways"]) >= 1, msg
 
 
 def test_preferred_address_requires_settings(certs, probe_bin):

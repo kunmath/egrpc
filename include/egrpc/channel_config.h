@@ -50,6 +50,9 @@ struct ChannelConfig {
   std::chrono::milliseconds max_reconnect_backoff{120000};
   double reconnect_backoff_jitter = 0.2;
   // Backoff resets only after a connection has held READY this long.
+  // Also caps the anti-flap window: a connection lost without carrying a call
+  // within min(this, max(initial_reconnect_backoff, 1 s)) of READY counts as
+  // a failed attempt.
   std::chrono::milliseconds ready_stability_threshold{60000};
   // Bound on draining streams after GOAWAY before the connection is replaced.
   std::chrono::milliseconds goaway_drain_timeout{5000};
@@ -76,8 +79,9 @@ struct ChannelConfig {
   std::string user_agent_prefix;
 
   // Named profile for cellular links (§5.2): keepalive_time = 60 s,
-  // keepalive_timeout = 20 s, keepalive_permit_without_calls = true; every
-  // other field keeps its default.
+  // keepalive_timeout = 20 s, keepalive_permit_without_calls = true,
+  // client_idle_timeout = 0 (disabled: the idle pings exist to keep the
+  // connection up); every other field keeps its default.
   //
   // Server-side requirements: the upstream gRPC server must be configured
   // with GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS <= 60000 and

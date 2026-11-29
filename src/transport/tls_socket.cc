@@ -76,9 +76,11 @@ bool HasSubjectAltName(X509* cert) {
 }
 
 // Upstream tsi_ssl_peer_matches_name(): the subject CN is consulted only when
-// the certificate has no subjectAltName at all (OpenSSL alone would also use
-// it when SANs exist but none is a DNS name). Partial wildcards never match.
-bool CertMatchesName(X509* cert, const std::string& name) {
+// the certificate has no DNS/URI/email/IP subjectAltName (OpenSSL alone would
+// also use it when SANs exist but none is a DNS name). Partial wildcards never
+// match.
+bool CertMatchesName(X509* cert, const std::string& raw_name) {
+  const std::string name = WithoutRootDot(raw_name);
   if (IsIpLiteral(name)) return X509_check_ip_asc(cert, name.c_str(), 0) == 1;
   unsigned int flags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
   if (HasSubjectAltName(cert)) flags |= X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
@@ -298,7 +300,8 @@ bool TlsSocket::StartConnect(const std::string& host, const std::vector<Resolved
     return false;
   }
   host_ = host;
-  tls_name_ = config.server_name_override.empty() ? host : config.server_name_override;
+  tls_name_ =
+      WithoutRootDot(config.server_name_override.empty() ? host : config.server_name_override);
   last_tls_error_.clear();
 
   if (!CreateSslContext(config)) {
@@ -496,6 +499,15 @@ bool TlsSocket::PeerMatchesHost(const std::string& host) const {
   const bool ok = CertMatchesName(cert, host);
   X509_free(cert);
   return ok;
+}
+
+std::string WithoutRootDot(std::string name) {
+  // "127.0.0.1." is not an IP literal (upstream treats it as a DNS name), so
+  // keep its dot rather than turning it into one.
+  if (name.size() > 1 && name.back() == '.' && !IsIpLiteral(name.substr(0, name.size() - 1))) {
+    name.pop_back();
+  }
+  return name;
 }
 
 std::string AuthorityHost(const std::string& authority) {
