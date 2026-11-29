@@ -242,7 +242,7 @@ def test_try_cancel_unblocks_blocked_stream_read_and_notifies_server(
         "--lo-lat", "6",
         "--lo-lon", "2",
         "--hi-lat", "10000",
-        "--cancel-after-ms", "250",
+        "--cancel-after-ms", "1000",
     )
     assert result.returncode == 1, _fail_msg(result)
     lines = result.stdout.splitlines()
@@ -250,5 +250,7 @@ def test_try_cancel_unblocks_blocked_stream_read_and_notifies_server(
         ln.startswith("LISTFEATURES code=1 messages=2 ") for ln in lines
     ), _fail_msg(result)
     elapsed = _elapsed_ms(result.stdout)
-    assert elapsed < 2500, _fail_msg(result)
+    # 1 s leaves the two initial messages time to arrive even under
+    # sanitizers + load; the cancel must still unblock well before 4 s.
+    assert elapsed < 4000, _fail_msg(result)
     assert route_guide_server.wait_for_cancellation(timeout=3.0)

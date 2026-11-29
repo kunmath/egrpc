@@ -115,6 +115,10 @@ auto-ack PINGs.
         with no trailers;
       ".../OkNoMessage": 200 headers + trailers grpc-status: 0, no DATA;
       ".../OkTwoMessages": 200 headers + two Features + grpc-status: 0;
+      ".../TwoMessagesNoTrailers": 200 headers + two Features, then the
+        stream is left open (no trailers, no RST_STREAM);
+      ".../TwoMessagesThenError": 200 headers + two Features + trailers
+        grpc-status: 9 (FAILED_PRECONDITION), grpc-message "two then error";
       ".../BadBinInitial": 200 headers carrying "x-init-bin: AAE,!!" (one
         element not base64) + one Feature + grpc-status: 0;
       ".../BadBinTrailers": 200 headers + one Feature + trailers
@@ -1294,6 +1298,19 @@ class H2TestServer:
                             h2conn.send_headers(sid, ok_headers)
                             h2conn.send_data(sid, feature + feature)
                             h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/TwoMessagesNoTrailers"):
+                            # Two responses, then the stream stays open: no
+                            # trailers ever arrive.
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature + feature)
+                        elif path.endswith("/TwoMessagesThenError"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature + feature)
+                            h2conn.send_headers(
+                                sid,
+                                [("grpc-status", "9"), ("grpc-message", "two then error")],
+                                end_stream=True,
+                            )
                         elif path.endswith("/BadBinInitial"):
                             h2conn.send_headers(sid, ok_headers + [("x-init-bin", "AAE,!!")])
                             h2conn.send_data(sid, feature)

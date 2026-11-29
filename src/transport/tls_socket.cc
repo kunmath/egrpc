@@ -11,9 +11,11 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <memory>
 
 namespace egrpc {
 namespace internal {
@@ -61,30 +63,137 @@ BIO* NewPemBio(const std::string& pem) {
   return BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
 }
 
-bool HasSubjectAltName(X509* cert) {
-  auto* names =
-      static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
-  if (names == nullptr) return false;
-  // Upstream counts only DNS, URI, email, and IP SANs.
-  bool any = false;
-  for (int i = 0; i < sk_GENERAL_NAME_num(names) && !any; ++i) {
-    const int type = sk_GENERAL_NAME_value(names, i)->type;
-    any = type == GEN_DNS || type == GEN_URI || type == GEN_EMAIL || type == GEN_IPADD;
+// --- Ports of upstream v1.85.4 ssl_transport_security.cc / ssl_utils.cc ---
+
+// looks_like_ip_address(): any ':' (IPv6), or a dotted quad.
+bool LooksLikeIpAddress(const std::string& name) {
+  size_t dot_count = 0;
+  size_t num_size = 0;
+  for (char c : name) {
+    if (c == ':') return true;
+    if (c >= '0' && c <= '9') {
+      if (num_size > 3) return false;
+      ++num_size;
+    } else if (c == '.') {
+      if (dot_count > 3 || num_size == 0) return false;
+      ++dot_count;
+      num_size = 0;
+    } else {
+      return false;
+    }
   }
-  GENERAL_NAMES_free(names);
-  return any;
+  return dot_count >= 3 && num_size != 0;
 }
 
-// Upstream tsi_ssl_peer_matches_name(): the subject CN is consulted only when
-// the certificate has no DNS/URI/email/IP subjectAltName (OpenSSL alone would
-// also use it when SANs exist but none is a DNS name). Partial wildcards never
-// match.
-bool CertMatchesName(X509* cert, const std::string& raw_name) {
-  const std::string name = WithoutRootDot(raw_name);
-  if (IsIpLiteral(name)) return X509_check_ip_asc(cert, name.c_str(), 0) == 1;
-  unsigned int flags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
-  if (HasSubjectAltName(cert)) flags |= X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
-  return X509_check_host(cert, name.data(), name.size(), flags, nullptr) == 1;
+// ASCII-only, like absl::EqualsIgnoreCase (never locale-dependent).
+char AsciiLowerChar(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c | 0x20) : c; }
+
+bool EqualsIgnoreCase(const std::string& a, const std::string& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (AsciiLowerChar(a[i]) != AsciiLowerChar(b[i])) return false;
+  }
+  return true;
+}
+
+// does_entry_match_name(): a terminal '.' is dropped from both sides; exact
+// (case-insensitive) match, or a whole left-most "*." label covering exactly
+// one label of a name with at least two more labels.
+bool DoesEntryMatchName(std::string entry, std::string name) {
+  if (entry.empty() || name.empty()) return false;
+  if (name.back() == '.') name.pop_back();
+  if (entry.back() == '.') {
+    entry.pop_back();
+    if (entry.empty()) return false;
+  }
+  if (EqualsIgnoreCase(name, entry)) return true;
+  if (entry.front() != '*') return false;
+  if (entry.size() < 3 || entry[1] != '.') return false;
+  const size_t name_subdomain_pos = name.find('.');
+  if (name_subdomain_pos == std::string::npos) return false;
+  if (name_subdomain_pos >= name.size() - 2) return false;
+  std::string name_subdomain = name.substr(name_subdomain_pos + 1);
+  entry.erase(0, 2);
+  const size_t dot = name_subdomain.find('.');
+  if (dot == std::string::npos || dot == name_subdomain.size() - 1) return false;
+  if (name_subdomain.back() == '.') name_subdomain.pop_back();
+  return !entry.empty() && EqualsIgnoreCase(name_subdomain, entry);
+}
+
+struct OpenSslFree {
+  void operator()(unsigned char* p) const { OPENSSL_free(p); }
+};
+struct GeneralNamesFree {
+  void operator()(GENERAL_NAMES* p) const { GENERAL_NAMES_free(p); }
+};
+
+// False if the string cannot be converted (upstream then fails the whole
+// peer construction, i.e. the handshake).
+bool Asn1ToUtf8(const ASN1_STRING* str, std::string* out) {
+  unsigned char* raw = nullptr;
+  const int n = ASN1_STRING_to_UTF8(&raw, str);
+  if (n < 0) return false;
+  std::unique_ptr<unsigned char, OpenSslFree> utf8(raw);
+  out->assign(reinterpret_cast<const char*>(utf8.get()), static_cast<size_t>(n));
+  return true;
+}
+
+// grpc_ssl_host_matches_name() + tsi_ssl_peer_matches_name(). Every SAN
+// entry counts (DNS, email, URI, IP, and "other types"); the subject CN is
+// consulted only when the certificate has no SAN entry at all and the name
+// does not look like an IP address. IP names match IP SANs exactly. An IPv6
+// zone id is ignored. A SAN or CN that cannot be decoded rejects the
+// certificate, as upstream's peer construction fails on it.
+bool CertMatchesName(X509* cert, const std::string& peer_name) {
+  std::string name = peer_name;
+  const size_t zone = name.find('%');
+  if (zone != std::string::npos) name.erase(zone);
+  if (name.empty()) return false;
+  const bool like_ip = LooksLikeIpAddress(name);
+
+  size_t san_count = 0;
+  bool matched = false;
+  std::unique_ptr<GENERAL_NAMES, GeneralNamesFree> names(
+      static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr)));
+  if (names != nullptr) {
+    for (int i = 0; i < sk_GENERAL_NAME_num(names.get()); ++i) {
+      const GENERAL_NAME* gn = sk_GENERAL_NAME_value(names.get(), i);
+      ++san_count;
+      std::string entry;
+      if (gn->type == GEN_DNS || gn->type == GEN_EMAIL || gn->type == GEN_URI) {
+        const ASN1_STRING* str = gn->type == GEN_DNS     ? gn->d.dNSName
+                                 : gn->type == GEN_EMAIL ? gn->d.rfc822Name
+                                                         : gn->d.uniformResourceIdentifier;
+        if (!Asn1ToUtf8(str, &entry)) return false;
+      } else if (gn->type == GEN_IPADD) {
+        const int len = ASN1_STRING_length(gn->d.iPAddress);
+        if (len != 4 && len != 16) return false;
+        char buf[INET6_ADDRSTRLEN];
+        if (inet_ntop(len == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(gn->d.iPAddress), buf,
+                      sizeof(buf)) == nullptr) {
+          return false;
+        }
+        entry = buf;
+      } else {
+        entry = "other types of SAN";
+      }
+      if (!matched) {
+        matched = like_ip ? (!entry.empty() && name == entry) : DoesEntryMatchName(entry, name);
+      }
+    }
+  }
+  if (matched) return true;
+  if (san_count != 0 || like_ip) return false;
+
+  X509_NAME* subject = X509_get_subject_name(cert);
+  if (subject == nullptr) return false;
+  const int cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+  if (cn_index < 0) return false;
+  const X509_NAME_ENTRY* cn_entry = X509_NAME_get_entry(subject, cn_index);
+  if (cn_entry == nullptr) return false;
+  std::string cn;
+  if (!Asn1ToUtf8(X509_NAME_ENTRY_get_data(cn_entry), &cn)) return false;
+  return DoesEntryMatchName(cn, name);
 }
 
 bool PemEndOfInput() {
@@ -385,32 +494,23 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
     if (ssl_ == nullptr) return Fail("SSL_new failed: " + SslErrorQueueString());
     if (SSL_set_fd(ssl_, fd_) != 1) return Fail("SSL_set_fd failed: " + SslErrorQueueString());
     SSL_set_connect_state(ssl_);
-    if (IsIpLiteral(tls_name_)) {
-      // No SNI for IP literals (RFC 6066); verify against the certificate's
-      // IP subjectAltName instead.
-      if (verify_peer_) {
-        X509_VERIFY_PARAM* param = SSL_get0_param(ssl_);
-        if (X509_VERIFY_PARAM_set1_ip_asc(param, tls_name_.c_str()) != 1) {
-          return Fail("failed to set IP for certificate verification: " + SslErrorQueueString());
-        }
-      }
-    } else {
-      if (SSL_set_tlsext_host_name(ssl_, tls_name_.c_str()) != 1) {
-        return Fail("failed to set SNI host name: " + SslErrorQueueString());
-      }
-      if (verify_peer_) {
-        SSL_set_hostflags(ssl_, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        if (SSL_set1_host(ssl_, tls_name_.c_str()) != 1) {
-          return Fail("failed to set verification host name: " + SslErrorQueueString());
-        }
-      }
+    // Like upstream, OpenSSL verifies only the chain; the peer name is
+    // checked after the handshake by the upstream-equivalent matcher. No SNI
+    // for names that look like IP addresses (upstream looks_like_ip_address).
+    if (!LooksLikeIpAddress(tls_name_) && SSL_set_tlsext_host_name(ssl_, tls_name_.c_str()) != 1) {
+      return Fail("failed to set SNI host name: " + SslErrorQueueString());
     }
   }
 
   ERR_clear_error();
   const int rc = SSL_connect(ssl_);
   if (rc == 1) {
-    if (verify_peer_ && !IsIpLiteral(tls_name_)) {
+    if (verify_peer_) {
+      // Defense in depth: SSL_VERIFY_PEER already aborts on a bad chain.
+      if (SSL_get_verify_result(ssl_) != X509_V_OK) {
+        return HandleTlsFailure("TLS handshake with '" + host_ +
+                                "' failed: certificate verification failed");
+      }
       X509* cert = SSL_get_peer_certificate(ssl_);
       const bool name_ok = cert != nullptr && CertMatchesName(cert, tls_name_);
       X509_free(cert);

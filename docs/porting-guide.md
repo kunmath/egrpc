@@ -92,8 +92,8 @@ Never ship desktop-generated `.pb.{h,cc}` to the target. See
 
 Requirements: a C++17 compiler, nghttp2, OpenSSL and protobuf-lite.
 `cmake --install` installs `libegrpc.so`, `libegrpc.a`, the `grpcpp/`, `grpc/`
-(only `grpc/impl/connectivity_state.h`) and
-`egrpc/` headers, and `egrpc.pc`. egrpc ships a pkg-config file (no CMake
+(only `grpc/impl/{connectivity_state,channel_arg_names,compression_types}.h`)
+and `egrpc/` headers, and `egrpc.pc`. egrpc ships a pkg-config file (no CMake
 package config), so in CMake use `find_package(PkgConfig)` plus
 `pkg_check_modules`:
 
@@ -129,8 +129,7 @@ egrpc does not need them. (On scarthgap, protobuf-lite 4.25.8 itself pulls in
 
 **Do not install egrpc into the same prefix or sysroot as upstream gRPC.**
 egrpc installs headers under upstream's own paths (`include/grpcpp/*` and
-`include/grpc/impl/connectivity_state.h`), so the two packages overwrite each
-other's files. The `meta-egrpc` recipe declares `RCONFLICTS:${PN}-dev =
+`include/grpc/impl/*.h`), so the two packages overwrite each other's files. The `meta-egrpc` recipe declares `RCONFLICTS:${PN}-dev =
 "grpc-dev"` for this reason.
 
 ## 4. Supported `grpc_cpp_plugin` version policy
@@ -155,20 +154,40 @@ other's files. The `meta-egrpc` recipe declares `RCONFLICTS:${PN}-dev =
 v0.1 is TLS-only (ALPN `h2`). `grpc::InsecureChannelCredentials()` compiles,
 but `CreateChannel` returns a lame channel whose calls fail with
 `UNIMPLEMENTED`. Targets accept `host`, `host:port`, `dns:///host:port` and
-`[ipv6]:port` (default port 443); other schemes yield an `INVALID_ARGUMENT`
-lame channel.
+`[ipv6]:port`; the port defaults to 443, also when it is empty after the
+`:` (`"localhost:"`, `"[::1]:"`), as upstream. Other schemes and a host
+containing ASCII control characters, whitespace or `/` yield an
+`INVALID_ARGUMENT` lame channel.
 
-Certificate hostname verification follows upstream's `tsi` rules: the name
-is matched against the certificate's subjectAltName entries, and the subject
-CN is consulted **only when the certificate has no DNS, URI, email or IP
-subjectAltName** (other SAN types, such as `otherName`, do not count). A
-certificate with, say, only an IP or URI SAN is therefore rejected for a
-host name even if its CN matches. Wildcards must be a whole left-most label
-(`*.example.com`); partial wildcards such as `f*.example.com` never match.
-IP-literal targets are matched against IP SANs. A fully qualified name's
-terminal root dot is ignored: target `"api.example.com."` sends SNI and
-verifies as `api.example.com` (certificates never carry the dot), and a
-per-call authority `"api.example.com."` passes the call-host check below.
+Certificate hostname verification is a port of upstream's matcher
+(`tsi_ssl_peer_matches_name` / `grpc_ssl_host_matches_name`). OpenSSL only
+verifies the certificate chain (a chain verification result other than OK
+also fails the connection after the handshake); the name is checked after
+the handshake:
+
+- The name is matched against the certificate's subjectAltName entries. The
+  subject CN is consulted **only when the certificate has no subjectAltName
+  entry at all** — every entry counts, including `otherName` and other
+  types — and the name does not look like an IP address. A certificate with,
+  say, only an IP, URI or `otherName` SAN is therefore rejected for a host
+  name even if its CN matches. A SAN entry that cannot be decoded (an IP
+  address that is neither 4 nor 16 bytes, a string that does not convert
+  to UTF-8), or such a CN, rejects the certificate outright, as upstream.
+- Matching is case-insensitive for ASCII letters only. A terminal `.` is
+  dropped from both the name and each certificate entry, so target
+  `"api.example.com."` sends SNI and verifies as `api.example.com`, a
+  certificate entry `api.example.com.` covers `api.example.com`, and a
+  per-call authority `"api.example.com."` passes the call-host check below.
+- Wildcards must be the whole left-most label and cover exactly one label,
+  with at least two labels after it: `*.example.com` matches
+  `a.example.com` but not `a.b.example.com` or `example.com`; partial
+  wildcards (`f*.example.com`), a bare `*` and `*.com` never match.
+- A name that looks like an IP address (any `:`, or a dotted quad) is
+  compared exactly with the text of each SAN entry (IP SANs in canonical
+  `inet_ntop` form) and never with the CN; an IPv6 zone id (`%eth0`) is
+  ignored. A mismatch fails the handshake with "certificate verification
+  failed: hostname mismatch", for IP names too. No SNI is sent for such
+  names.
 
 **mTLS with an in-memory identity** works as upstream: set both
 `pem_private_key` (unencrypted PEM key) and `pem_cert_chain` (PEM leaf
@@ -209,16 +228,36 @@ auto channel = grpc::CreateChannel("api.example.com:443", grpc::SslCredentials(s
   server certificate the connection verified, or equal the channel's TLS
   name, or — when an SSL target name override is configured — equal (raw,
   port included) the name upstream's security connector was created for
-  (the default authority's host; without `GRPC_ARG_DEFAULT_AUTHORITY` that is the override itself). Otherwise the call
-  fails with `UNAUTHENTICATED` without being sent. Plain channels are
-  unaffected (their default authority is the verified name). With an
-  override, a `GRPC_ARG_DEFAULT_AUTHORITY` whose host the certificate does
-  not cover makes every call without `set_authority` fail, e.g. override
-  `foo.test` (the cert's only name) plus default authority
-  `alias.test:8443`.
+  (the default authority's host; without `GRPC_ARG_DEFAULT_AUTHORITY` that
+  is the override itself). Otherwise the call fails with `UNAUTHENTICATED`
+  without being sent. Plain channels are unaffected (their default
+  authority is the verified name). With an override, a
+  `GRPC_ARG_DEFAULT_AUTHORITY` whose host the certificate does not cover
+  makes every call without `set_authority` fail **when the default
+  authority differs from its bare host** (it carries a `:port` or IPv6
+  brackets), since upstream compares the raw `:authority` with that host:
+  e.g. override `foo.test` (the cert's only name) plus default authority
+  `alias.test:8443` fails, while plain `alias.test` passes.
 
 Authority and name-override values containing ASCII control characters yield
 an `INVALID_ARGUMENT` lame channel.
+
+### Peer, version and debug strings
+
+- `ClientContext::peer()` is per call, in upstream's format: the address of
+  the connection the call was submitted on — `"ipv4:203.0.113.7:443"`, or
+  for IPv6 upstream's URI form `"ipv6:%5B2001:db8::1%5D:443"` (an
+  IPv4-mapped IPv6 address is reported as `ipv4:`). A call that never
+  reached a connection (e.g. it failed `UNAVAILABLE` while connecting)
+  reports the channel target `"host:port"` (IPv6 bracketed:
+  `"[::1]:443"`), like upstream's target fallback. It is recorded when the
+  call completes (unary return, `ClientReader::Finish()`) and is `""`
+  before that and on lame channels; upstream also reports it while the
+  call is in flight.
+- `ClientContext::debug_error_string()` always returns `""`; the `Status`
+  message carries the details.
+- `grpc::Version()` (`<grpcpp/grpcpp.h>`) returns `"1.85.4-egrpc-0.1.0"`:
+  the upstream grpc++ version egrpc mirrors, plus egrpc's own.
 
 ### Connectivity state
 
@@ -277,6 +316,13 @@ Generated code for these compiles unchanged, but calls fail with
 
 Unary calls and server-streaming `grpc::ClientReader` are fully supported.
 
+A unary call must receive exactly one response message. As upstream, this
+is checked when the call ends and the server's status otherwise decides:
+`OK` with no message fails `UNIMPLEMENTED` ("No message returned for unary
+request"), `OK` with two or more fails `UNIMPLEMENTED` ("unary call
+received more than one response message"); a non-OK status is returned as
+is, and a server that never sends trailers leaves the call to its deadline.
+
 ### Metadata limits
 
 - Received metadata is capped at **16 KiB per HEADERS block** (sum of
@@ -302,6 +348,10 @@ Unary calls and server-streaming `grpc::ClientReader` are fully supported.
 egrpc sends `grpc-accept-encoding: identity`. A server that still sends a
 compressed message (flag = 1) fails the call with `INTERNAL`. Disable
 response compression for egrpc clients on the server side.
+`ChannelArguments::SetCompressionAlgorithm()` (and
+`GRPC_COMPRESSION_CHANNEL_DEFAULT_ALGORITHM`) is accepted and ignored: a
+non-`GRPC_COMPRESS_NONE` value does not fail, requests still go out
+uncompressed.
 
 ### `ChannelArguments`
 
@@ -323,8 +373,14 @@ other key is accepted and silently ignored:
 | `GRPC_ARG_DEFAULT_AUTHORITY` | default `:authority` | string; see [Authority and TLS server name](#authority-and-tls-server-name) |
 | `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG` (`SetSslTargetNameOverride`) | TLS SNI + hostname verification name (+ default `:authority`) | string; `:port` / `[]` stripped for TLS; empty is ignored |
 
-Load-balancing, service-config, proxy, compression, retry and other upstream
-keys have no effect.
+The key macros come from `<grpc/impl/channel_arg_names.h>`, a copy of
+upstream's full list (and `GRPC_COMPRESSION_*` / `grpc_compression_algorithm`
+from `<grpc/impl/compression_types.h>`), so code naming any upstream key
+compiles. Load-balancing, service-config, proxy, compression, retry and
+other upstream keys have no effect; the upstream setters
+`SetLoadBalancingPolicyName()`, `SetServiceConfigJSON()` and
+`SetCompressionAlgorithm()` store their keys and are likewise ignored
+(egrpc is always `pick_first`, without service config or compression).
 
 ### `ClientReader::Finish()` without draining
 
@@ -354,6 +410,10 @@ without blocking on the network.
   upstream.
 - On `GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings")` egrpc doubles
   `keepalive_time` for later connections and logs a warning.
+- egrpc does not implement upstream's client-side ping throttle
+  (`GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA`, default 2 PINGs without an
+  intervening data/header frame): while keepalive is active it pings every
+  `keepalive_time` regardless of traffic. The key is accepted and ignored.
 
 ### Reconnect backoff and GOAWAY
 
@@ -382,13 +442,14 @@ without blocking on the network.
   call or `GetState(true)` needs a connection.
 - Anti-flap exception: a READY connection lost **before carrying any
   stream** and within the **anti-flap window** of reaching READY —
-  `min(ready_stability_threshold, max(initial backoff, 1 s))`, i.e. **1 s**
-  by default — counts as a **failed connection attempt**: TRANSIENT_FAILURE
-  plus backoff, exactly as if the connect had failed. This catches a
-  crash-looping server that sends SETTINGS then GOAWAY every time. A healthy
-  server that closes an unused connection later than that (e.g. its
-  `MAX_CONNECTION_IDLE` / `MAX_CONNECTION_AGE`) just takes the channel to
-  IDLE. Upstream has no such anti-flap rule.
+  `min(ready_stability_threshold, 1 s)`, i.e. **1 s** unless the threshold
+  is lower, independent of the backoff settings — counts as a **failed
+  connection attempt**: TRANSIENT_FAILURE plus backoff, exactly as if the
+  connect had failed. This catches a crash-looping server that sends
+  SETTINGS then GOAWAY every time. A healthy server that closes an unused
+  connection later than that (e.g. its `MAX_CONNECTION_IDLE` /
+  `MAX_CONNECTION_AGE`) just takes the channel to IDLE. Upstream has no such
+  anti-flap rule.
 - A failed connection attempt puts the channel into TRANSIENT_FAILURE, and
   it is **sticky** (gRFC A62): the channel keeps reporting
   TRANSIENT_FAILURE through the following backoff-paced attempts until one
@@ -400,8 +461,11 @@ without blocking on the network.
   connection is closed with GOAWAY and the channel goes IDLE; the next call
   reconnects without backoff. `0` disables it (and `CellularProfile()`
   disables it, since its idle pings exist to keep the connection up). The
-  idle clock restarts whenever a call ends, however it ends (completed,
-  cancelled, deadline, failed). Unlike upstream, the timer only runs while
+  idle clock restarts whenever a call starts or ends, however it ends
+  (completed, cancelled, deadline, failed) — including a call rejected at
+  submission without being sent (`UNAUTHENTICATED` call-host mismatch,
+  cancellation or deadline found at submission). Unlike upstream, the timer
+  only runs while
   READY: a channel retrying in TRANSIENT_FAILURE keeps retrying instead of
   dropping back to IDLE.
 
@@ -449,7 +513,8 @@ counterpart of `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`.
 
 `CellularProfile()` sets `keepalive_time = 60 s`, `keepalive_timeout = 20 s`,
 `keepalive_permit_without_calls = true` (unlike the plain defaults, it pings
-idle channels too). **The server must allow it**: set
+idle channels too) and `client_idle_timeout = 0` (no idle close: the idle
+pings exist to keep the connection up). **The server must allow it**: set
 `GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS <= 60000` and
 `GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS = 1` on the upstream server.
 Otherwise it answers with `GOAWAY(ENHANCE_YOUR_CALM, "too_many_pings")` and

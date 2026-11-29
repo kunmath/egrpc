@@ -33,6 +33,7 @@ _OK = 0
 _CANCELLED = 1
 _DEADLINE_EXCEEDED = 4
 _UNAVAILABLE = 14
+_UNAUTHENTICATED = 16
 _H2_CANCEL = 0x8
 
 
@@ -1058,22 +1059,24 @@ def test_ready_then_goaway_without_streams_fails_fail_fast_calls_fast(certs, pro
     assert int(kv["MAX_CALL_MS"]) < 400, msg
 
 
-def test_ready_connection_lost_after_flap_window_goes_idle(certs, probe_bin):
+@pytest.mark.parametrize("initial_backoff_ms", ["1000", "5000"])
+def test_ready_connection_lost_after_flap_window_goes_idle(
+    certs, probe_bin, initial_backoff_ms
+):
     """Regression: a healthy server that closes each connection 1.5 s after
-    its SETTINGS (e.g. an idle-connection timeout). With the default 1 s
-    initial backoff the anti-flap window is
-    min(ready_stability_threshold, max(initial backoff, 1 s)) = 1 s, so
-    losing the unused READY connection after 1.5 s is not a failed attempt:
-    the channel goes IDLE and stays there (no backoff-paced reconnects, no
-    TRANSIENT_FAILURE) until calls need it, and fail-fast calls then all
-    succeed."""
+    its SETTINGS (e.g. an idle-connection timeout). The anti-flap window is
+    min(ready_stability_threshold, 1 s) = 1 s whatever the initial backoff
+    (also with a 5 s one), so losing the unused READY connection after
+    1.5 s is not a failed attempt: the channel goes IDLE and stays there (no
+    backoff-paced reconnects, no TRANSIENT_FAILURE) until calls need it, and
+    fail-fast calls then all succeed."""
     with H2TestServer(
         certs.cert, certs.key, mode="flap_ready_drop", hold_ms=1500
     ) as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "ready_drop_idle",
             "--host", "127.0.0.1",
-            "--initial-backoff-ms", "1000",
+            "--initial-backoff-ms", initial_backoff_ms,
             "--max-backoff-ms", "120000",
             "--multiplier", "1.6",
             "--jitter", "0",
@@ -1232,12 +1235,12 @@ def test_reset_backoff_while_ready_keeps_ready_stability(
     """ResetConnectionBackoff() while READY must keep the READY timestamp.
     Connect without a call, reset the backoff, and ~800 ms later the server
     GOAWAYs the connection, which never carried a stream. The anti-flap
-    window is min(ready_stability_threshold, max(initial backoff 3 s, 1 s)):
-    300 ms here, so the loss is of a stable connection: IDLE, and a
-    fail-fast call reconnects and succeeds (were the timestamp forgotten, it
-    would count as a failed attempt: TRANSIENT_FAILURE and UNAVAILABLE).
-    Control: with a 5 s threshold the window is 3 s and the same loss is a
-    failed attempt."""
+    window is min(ready_stability_threshold, 1 s): 300 ms here, so the loss
+    is of a stable connection: IDLE, and a fail-fast call reconnects and
+    succeeds (were the timestamp forgotten, it would count as a failed
+    attempt: TRANSIENT_FAILURE and UNAVAILABLE). Control: with a 5 s
+    threshold the window is 1 s and the same loss (~800 ms) is a failed
+    attempt."""
     with H2TestServer(certs.cert, certs.key, mode="goaway_idle_then_ok", hold_ms=800) as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, "reset_while_ready",
@@ -1357,6 +1360,41 @@ def test_client_idle_clock_restarts_when_call_removed_locally(
     assert len(conns) == 1, msg
     assert len(conns[0]["requests"]) == 1, msg
     # Closed by the client's idle timeout (graceful GOAWAY).
+    assert len(conns[0]["goaways"]) >= 1, msg
+
+
+def test_client_idle_clock_counts_call_rejected_at_submission(certs, probe_bin):
+    """client_idle_timeout = 800 ms. The connection comes up without a call;
+    ~400 ms after READY a call whose per-call :authority the certificate
+    does not cover is rejected UNAUTHENTICATED at submission (nothing is
+    sent). That call still counts as activity: the connection idles out a
+    full timeout after the rejection (~800 ms), not at 800 ms after READY
+    (~400 ms after the rejection)."""
+    with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok") as srv:
+        result = _run_probe(
+            probe_bin, certs, srv.port, "idle_after_rejected_call",
+            "--host", "127.0.0.1",
+            "--idle-timeout-ms", "800",
+            "--cancel-after-ms", "400",
+            "--deadline-ms", "3000",
+        )
+        srv.wait_for_goaways(1, timeout=2.0)
+        conns = srv.connections
+    kv = _checked(result)
+    msg = "conns={}{}".format(conns, _fail_msg(result))
+    assert kv["READY"] == "1", msg
+    assert kv["CALL_STATUS"] == str(_UNAUTHENTICATED), msg
+    assert kv["CALL_ORIGIN"] == "local", msg
+    assert "does not match SSL server name" in kv["CALL_MESSAGE"], msg
+    assert 350 <= int(kv["REJECTED_AFTER_READY_MS"]) < 700, msg
+    assert kv["STATE_AT_REJECTION"] == "READY", msg
+    assert kv["WENT_IDLE"] == "1", msg
+    # Without counting the rejected call: ~400 ms (800 - 400).
+    assert 700 <= int(kv["IDLE_AFTER_REJECTION_MS"]) < 3000, msg
+    assert kv["CONNECT_ATTEMPTS"] == "1", msg
+    assert len(conns) == 1, msg
+    # The rejected call never reached the wire.
+    assert conns[0]["requests"] == [], msg
     assert len(conns[0]["goaways"]) >= 1, msg
 
 

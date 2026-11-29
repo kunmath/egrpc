@@ -4,6 +4,7 @@
 // replace, and bounded clean shutdown.
 #include "core/channel_impl.h"
 
+#include <arpa/inet.h>
 #include <egrpc/log.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -99,6 +100,29 @@ bool SameEndpoint(const ResolvedAddress& a, const ResolvedAddress& b) {
   return false;
 }
 
+// Upstream's peer string format: "ipv4:1.2.3.4:443" / "ipv6:%5B::1%5D:443".
+std::string FormatPeerAddress(const ResolvedAddress& ra) {
+  char buf[INET6_ADDRSTRLEN];
+  if (ra.addr.ss_family == AF_INET) {
+    const auto* a = reinterpret_cast<const sockaddr_in*>(&ra.addr);
+    if (inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf)) == nullptr) return {};
+    return std::string("ipv4:") + buf + ":" + std::to_string(ntohs(a->sin_port));
+  }
+  if (ra.addr.ss_family == AF_INET6) {
+    const auto* a = reinterpret_cast<const sockaddr_in6*>(&ra.addr);
+    const uint16_t port = ntohs(a->sin6_port);
+    if (IN6_IS_ADDR_V4MAPPED(&a->sin6_addr)) {
+      // Upstream reports an IPv4-mapped address as ipv4.
+      if (inet_ntop(AF_INET, &a->sin6_addr.s6_addr[12], buf, sizeof(buf)) == nullptr) return {};
+      return std::string("ipv4:") + buf + ":" + std::to_string(port);
+    }
+    if (inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof(buf)) == nullptr) return {};
+    // Upstream builds a URI whose path percent-encodes the brackets.
+    return std::string("ipv6:%5B") + buf + "%5D:" + std::to_string(port);
+  }
+  return {};
+}
+
 void UpdateMax(std::atomic<size_t>& high_water, size_t value) {
   if (value > high_water.load(std::memory_order_relaxed)) {
     high_water.store(value, std::memory_order_relaxed);
@@ -125,6 +149,8 @@ ChannelImpl::ChannelImpl(std::string host, uint16_t port, TlsConfig tls, Channel
                      ? options.default_authority
                      : (host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") + ":" +
                            std::to_string(port)),
+      target_((host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") + ":" +
+              std::to_string(port)),
       tls_(std::move(tls)),
       options_(std::move(options)),
       effective_max_receive_message_size_(
@@ -165,6 +191,7 @@ ChannelImpl::CallHandle ChannelImpl::StartCall(
                                                    ? std::move(prebound_completion)
                                                    : std::make_shared<CallCompletion>(call_id);
   if (completion->call_id() == 0) completion->set_call_id(call_id);
+  completion->SetPeer(target_);
 
   // Send-path bound (§4.5) and 32-bit gRPC length-prefix wire limit (§5.1):
   // checked before anything is queued, so the caller gets kResourceExhausted
@@ -732,10 +759,14 @@ void ChannelImpl::StartSession() {
       connect_timer_ = 0;
     }
     if (state_ == ConnectivityState::kConnecting) {
-      SetState(ConnectivityState::kReady);
+      // Peer first, so a thread woken by the READY transition sees it.
       if (connected_address_index_ < attempt_addresses_.size()) {
         preferred_address_ = attempt_addresses_[connected_address_index_];
+        std::string peer = FormatPeerAddress(*preferred_address_);
+        std::lock_guard<std::mutex> lock(peer_mu_);
+        peer_address_ = std::move(peer);
       }
+      SetState(ConnectivityState::kReady);
       last_call_activity_ = steady_clock::now();
       ready_at_ = last_call_activity_;
       ArmIdleTimer();
@@ -978,6 +1009,9 @@ void ChannelImpl::FailDrainingCalls(const std::string& message) {
 }
 
 void ChannelImpl::SubmitCall(PendingCall pc) {
+  // Every call counts as activity for the client idle timeout, however it
+  // ends (upstream's idle filter counts call starts).
+  last_call_activity_ = steady_clock::now();
   auto cancel_pending_timer = [&] {
     if (pc.deadline_timer != 0) {
       loop_.CancelTimer(pc.deadline_timer);
@@ -1135,6 +1169,10 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
     return;
   }
   call->OnSubmitted(stream_id);
+  {
+    std::lock_guard<std::mutex> lock(peer_mu_);
+    if (!peer_address_.empty()) pc.completion->SetPeer(peer_address_);
+  }
   connection_carried_call_ = true;
   last_call_activity_ = steady_clock::now();
   active_calls_.emplace(cid, std::move(call));
@@ -1325,14 +1363,12 @@ void ChannelImpl::EnterTransientFailure(std::string detail) {
   //
   // Exception (anti-flap): a connection that never carried a stream and
   // was lost almost immediately after READY (e.g. a server that sends
-  // SETTINGS then GOAWAY every time) counts as a failed attempt. The window is short (max(initial
-  // backoff, 1 s), at most the stability threshold) so a healthy server that closes idle
+  // SETTINGS then GOAWAY every time) counts as a failed attempt. The window is short (1 s, at most
+  // the stability threshold, independent of the backoff) so a healthy server that closes idle
   // connections — e.g. MAX_CONNECTION_IDLE / MAX_CONNECTION_AGE — still just takes the channel to
   // IDLE, as upstream.
   const auto lost_at = steady_clock::now();
-  const milliseconds flap_window =
-      std::min(options_.ready_stability_threshold,
-               std::max(options_.initial_reconnect_backoff, milliseconds(1000)));
+  const milliseconds flap_window = std::min(options_.ready_stability_threshold, milliseconds(1000));
   const bool unproductive_flap = state_ == ConnectivityState::kReady && !connection_carried_call_ &&
                                  lost_at - ready_at_ < flap_window;
   const bool lost_ready_connection = state_ == ConnectivityState::kReady && !unproductive_flap;

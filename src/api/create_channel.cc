@@ -23,6 +23,8 @@ namespace egrpc {
 namespace internal {
 
 // "host:port", "host" (⇒ 443), optionally prefixed dns:///; bracketed IPv6.
+// An empty port after ':' and hosts with ASCII controls, whitespace, or '/'
+// are rejected.
 bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* port) {
   std::string rest = target;
   constexpr char kDnsPrefix[] = "dns:///";
@@ -40,7 +42,7 @@ bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* 
     *host = rest.substr(1, close - 1);
     if (close + 1 < rest.size()) {
       if (rest[close + 1] != ':') return false;
-      port_part = rest.substr(close + 2);
+      port_part = rest.substr(close + 2);  // "[::1]:" → default port, as upstream
     }
   } else {
     const size_t colon = rest.rfind(':');
@@ -49,10 +51,15 @@ bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* 
     } else {
       if (rest.find(':') != colon) return false;  // unbracketed IPv6
       *host = rest.substr(0, colon);
-      port_part = rest.substr(colon + 1);
+      port_part = rest.substr(colon + 1);  // "localhost:" → default port, as upstream
     }
   }
   if (host->empty()) return false;
+  // A host is a DNS name or an IP literal: no ASCII controls, spaces, or path.
+  for (const char c : *host) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u <= 0x20 || u == 0x7f || c == '/') return false;
+  }
 
   if (port_part.empty()) {
     *port = 443;

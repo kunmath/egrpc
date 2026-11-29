@@ -85,6 +85,7 @@ class RouteGuideTestServer:
             (initial metadata "egrpc-gen" and Feature.location.longitude).
         server_options: extra grpc.server() channel options, a sequence of
             (key, value) pairs (e.g. grpc.max_connection_age_ms).
+        host: listen address (default "127.0.0.1"; "[::1]" for IPv6).
 
     ``peers`` lists the distinct ``context.peer()`` strings seen by
     GetFeature (one per client connection, since each connection uses its own
@@ -100,6 +101,7 @@ class RouteGuideTestServer:
         root_ca_file=None,
         server_generation=0,
         server_options=(),
+        host="127.0.0.1",
     ):
         self._certfile = certfile
         self._keyfile = keyfile
@@ -108,6 +110,7 @@ class RouteGuideTestServer:
         self._root_ca_file = root_ca_file
         self.server_generation = server_generation
         self._server_options = list(server_options)
+        self._host = host
         self._peer_lock = threading.Lock()
         self._peers = []
         self._attempt_lock = threading.Lock()
@@ -461,7 +464,7 @@ class RouteGuideTestServer:
             )
         else:
             creds = grpc.ssl_server_credentials(((key, cert),))
-        addr = "127.0.0.1:{}".format(self._requested_port)
+        addr = "{}:{}".format(self._host, self._requested_port)
         # A fixed port may still be held briefly by a just-stopped instance.
         deadline = time.monotonic() + 10.0
         while True:

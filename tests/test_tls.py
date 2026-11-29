@@ -4,6 +4,7 @@ mTLS through SslCredentialsOptions, and the SSL target name override.
 """
 
 import os
+import socket
 import ssl
 import subprocess
 
@@ -476,3 +477,127 @@ def test_call_authority_target_host_not_admitted_without_override(
         code, _, _, msg = _run_shim(
             shim_tls_bin, target, "--ca", c.cert, "--call-authority", target)
         assert code == _UNAVAILABLE, msg
+
+
+# --- Certificate-side name forms (upstream does_entry_match_name) ------------
+
+
+@pytest.fixture(scope="module")
+def root_dot_san_certs(tmp_path_factory):
+    """The only SAN is DNS:localhost. (terminal root dot on the cert side)."""
+    return _self_signed(tmp_path_factory, "rootdot", "/CN=unrelated", "DNS:localhost.")
+
+
+@pytest.fixture(scope="module")
+def other_name_san_certs(tmp_path_factory):
+    """CN=localhost and a single otherName SAN entry."""
+    return _self_signed(tmp_path_factory, "othername", "/CN=localhost",
+                        "otherName:1.2.3.4;UTF8:egrpc-test")
+
+
+def test_cert_side_root_dot_matches_bare_name(shim_tls_bin, root_dot_san_certs):
+    """A certificate entry "localhost." covers target "localhost": upstream
+    drops a terminal dot from both the name and each certificate entry."""
+    c = root_dot_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, "localhost:{}".format(srv.port), "--ca", c.cert)
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+
+def test_other_name_san_disables_cn_fallback(shim_tls_bin, other_name_san_certs):
+    """Any SAN entry -- an otherName too -- means the CN is not consulted:
+    CN=localhost does not verify "localhost"."""
+    c = other_name_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, "localhost:{}".format(srv.port), "--ca", c.cert)
+    assert code == _UNAVAILABLE, msg
+    assert "certificate verification failed: hostname mismatch" in message, msg
+
+
+# --- ClientContext::peer(), grpc::Version(), ignored args, target checks -----
+
+
+def _line_value(out, prefix):
+    line = next(ln for ln in out.splitlines() if ln.startswith(prefix + " "))
+    return line.split("=", 1)[1]
+
+
+def test_peer_and_version_after_calls(shim_tls_bin, multi_san_certs):
+    """ClientContext::peer() is empty before the call and upstream's
+    "ipv4:<ip>:<port>" after a unary call and after a stream's Finish();
+    debug_error_string() is empty; grpc::Version() names the mirrored
+    upstream version. The ignored channel args (LB policy, service config,
+    gzip compression) are accepted and change nothing."""
+    c = multi_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        want = "ipv4:127.0.0.1:{}".format(srv.port)
+        for extra in ([], ["--ignored-args", "1"]):
+            code, _, out, msg = _run_shim(
+                shim_tls_bin, target, "--ca", c.cert, "--stream", "1", *extra)
+            assert code == _OK, msg
+            assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+            assert _line_value(out, "VERSION") == "1.85.4-egrpc-0.1.0", msg
+            assert _line_value(out, "PEER_BEFORE") == "", msg
+            assert _line_value(out, "PEER") == want, msg
+            assert _line_value(out, "DEBUG_ERROR_STRING") == "", msg
+            assert "STREAM_STATUS code=0 features=5" in out.splitlines(), msg
+            assert _line_value(out, "STREAM_PEER") == want, msg
+
+
+def _ipv6_loopback_available():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.fixture(scope="module")
+def ipv6_loopback_certs(tmp_path_factory):
+    """SAN IP:::1 only."""
+    return _self_signed(tmp_path_factory, "ipv6lo", "/CN=ipv6-loopback", "IP:::1")
+
+
+@pytest.mark.skipif(not _ipv6_loopback_available(), reason="IPv6 loopback unavailable")
+def test_peer_over_ipv6_uses_upstream_uri_form(shim_tls_bin, ipv6_loopback_certs):
+    """Over IPv6, peer() is upstream's URI form with percent-encoded
+    brackets: "ipv6:%5B::1%5D:<port>", for unary calls and streams."""
+    c = ipv6_loopback_certs
+    with RouteGuideTestServer(c.cert, c.key, host="[::1]") as srv:
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, "[::1]:{}".format(srv.port), "--ca", c.cert, "--stream", "1")
+    want = "ipv6:%5B::1%5D:{}".format(srv.port)
+    assert code == _OK, msg
+    assert _line_value(out, "PEER") == want, msg
+    assert _line_value(out, "STREAM_PEER") == want, msg
+
+
+def test_peer_falls_back_to_target_when_never_connected(shim_tls_bin, certs):
+    """A call that never reaches a connection (nothing listens) reports the
+    channel target as its peer, as upstream."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    target = "127.0.0.1:{}".format(port)
+    code, _, out, msg = _run_shim(
+        shim_tls_bin, target, "--ca", certs.cert, "--deadline-ms", "3000")
+    assert code == _UNAVAILABLE, msg
+    assert _line_value(out, "PEER") == target, msg
+
+
+@pytest.mark.parametrize("target", [
+    "local host:443", "bad\thost:443", "a/b:443", "bad\x01host",
+])
+def test_malformed_target_is_invalid_argument_and_has_no_peer(shim_tls_bin, certs, target):
+    """Hosts with ASCII controls, whitespace or '/' give a lame channel
+    failing every call INVALID_ARGUMENT locally; peer() stays empty."""
+    code, message, out, msg = _run_shim(shim_tls_bin, target, "--ca", certs.cert)
+    assert code == 3, msg
+    assert "unsupported channel target" in message, msg
+    assert "local=1" in msg, msg
+    assert _line_value(out, "PEER") == "", msg

@@ -193,6 +193,13 @@ class ChannelImpl {
   // Blocks until state() != last or `deadline` passes; returns true on a
   // change. Any thread (must not be called on the EventThread).
   bool WaitForStateChange(ConnectivityState last, std::chrono::steady_clock::time_point deadline);
+  // Address of the most recent READY connection in upstream's peer format
+  // ("ipv4:1.2.3.4:443", "ipv6:[::1]:443"); empty before the first one.
+  // Any thread.
+  std::string peer_address() const {
+    std::lock_guard<std::mutex> lock(peer_mu_);
+    return peer_address_;
+  }
   // Current keepalive_time (doubled on GOAWAY ENHANCE_YOUR_CALM/too_many_pings,
   // §5.2; applies from the next connection on).
   std::chrono::milliseconds effective_keepalive_time() const {
@@ -303,6 +310,9 @@ class ChannelImpl {
   const std::string host_;
   const uint16_t port_;
   const std::string authority_;  // host:port (§5.1)
+  // host:port as given (IPv6 bracketed): a call's peer() until it is
+  // submitted on a connection, like upstream's fallback to the target.
+  const std::string target_;
   const TlsConfig tls_;
   const ChannelOptions options_;
   const size_t effective_max_receive_message_size_;
@@ -408,6 +418,9 @@ class ChannelImpl {
   // Signalled by SetState() for WaitForStateChange().
   std::mutex state_mu_;
   std::condition_variable state_cv_;
+  // Leaf lock: guards peer_address_ (read from caller threads).
+  mutable std::mutex peer_mu_;
+  std::string peer_address_;
   std::atomic<int64_t> effective_keepalive_time_ms_{0};
   std::atomic<uint64_t> connect_attempts_{0};
 

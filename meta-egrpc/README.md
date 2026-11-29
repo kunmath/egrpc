@@ -41,7 +41,7 @@ resilient_subscribe example clients (package `egrpc-examples`, renamed
 `libegrpc-examples`), regenerating their stubs in-recipe as described below.
 
 **Conflicts with upstream gRPC.** egrpc's headers live at upstream's paths
-(`${includedir}/grpcpp/*`, `${includedir}/grpc/impl/connectivity_state.h`),
+(`${includedir}/grpcpp/*`, `${includedir}/grpc/impl/{connectivity_state,channel_arg_names,compression_types}.h`),
 so the `-dev` package declares `RCONFLICTS:${PN}-dev = "grpc-dev"`. Do not put
 both in one image or SDK, and do not make one recipe `DEPENDS` on both
 `egrpc` and `grpc` (their recipe-sysroot files would overlap).

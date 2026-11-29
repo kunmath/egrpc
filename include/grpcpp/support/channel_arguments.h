@@ -2,54 +2,20 @@
 // ignore unknown args; CreateCustomChannel honors the keepalive args
 // (§5.2), the reconnect backoff args (§5.3), the max message sizes, the
 // primary user-agent prefix, the client idle timeout, the default authority,
-// and the SSL target name override. The
-// GRPC_ARG_* names are upstream's channel-arg keys (normally from
-// grpc/impl/channel_arg_names.h), defined here so user code compiles
-// unchanged.
+// and the SSL target name override. The GRPC_ARG_* names come from
+// <grpc/impl/channel_arg_names.h>, a copy of upstream's key list.
 #pragma once
+
+#include <grpc/impl/channel_arg_names.h>
+#include <grpc/impl/compression_types.h>
 
 #include <map>
 #include <string>
 
-#ifndef GRPC_ARG_KEEPALIVE_TIME_MS
-#define GRPC_ARG_KEEPALIVE_TIME_MS "grpc.keepalive_time_ms"
-#endif
-#ifndef GRPC_ARG_KEEPALIVE_TIMEOUT_MS
-#define GRPC_ARG_KEEPALIVE_TIMEOUT_MS "grpc.keepalive_timeout_ms"
-#endif
-#ifndef GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS
-#define GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS "grpc.keepalive_permit_without_calls"
-#endif
-#ifndef GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS
-#define GRPC_ARG_INITIAL_RECONNECT_BACKOFF_MS "grpc.initial_reconnect_backoff_ms"
-#endif
-#ifndef GRPC_ARG_MIN_RECONNECT_BACKOFF_MS
-#define GRPC_ARG_MIN_RECONNECT_BACKOFF_MS "grpc.min_reconnect_backoff_ms"
-#endif
-#ifndef GRPC_ARG_MAX_RECONNECT_BACKOFF_MS
-#define GRPC_ARG_MAX_RECONNECT_BACKOFF_MS "grpc.max_reconnect_backoff_ms"
-#endif
-#ifndef GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH
-#define GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH "grpc.max_receive_message_length"
-#endif
-#ifndef GRPC_ARG_MAX_SEND_MESSAGE_LENGTH
-#define GRPC_ARG_MAX_SEND_MESSAGE_LENGTH "grpc.max_send_message_length"
-#endif
-#ifndef GRPC_ARG_PRIMARY_USER_AGENT_STRING
-#define GRPC_ARG_PRIMARY_USER_AGENT_STRING "grpc.primary_user_agent"
-#endif
-// Pre-upstream-name alias kept for source compatibility with older egrpc code.
+// Pre-upstream-name alias kept for source compatibility with older egrpc code
+// (not an upstream macro).
 #ifndef GRPC_ARG_PRIMARY_USER_AGENT
 #define GRPC_ARG_PRIMARY_USER_AGENT GRPC_ARG_PRIMARY_USER_AGENT_STRING
-#endif
-#ifndef GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS
-#define GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS "grpc.client_idle_timeout_ms"
-#endif
-#ifndef GRPC_ARG_DEFAULT_AUTHORITY
-#define GRPC_ARG_DEFAULT_AUTHORITY "grpc.default_authority"
-#endif
-#ifndef GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
-#define GRPC_SSL_TARGET_NAME_OVERRIDE_ARG "grpc.ssl_target_name_override"
 #endif
 
 namespace grpc {
@@ -76,6 +42,19 @@ class ChannelArguments {
   // instead of the target host (also the default :authority).
   void SetSslTargetNameOverride(const std::string& name) {
     SetString(GRPC_SSL_TARGET_NAME_OVERRIDE_ARG, name);
+  }
+
+  // Upstream setters egrpc stores and ignores: there are no LB policies or
+  // service configs (always pick_first) and no compression (design §2) — a
+  // non-NONE algorithm is accepted and requests still go out uncompressed.
+  void SetLoadBalancingPolicyName(const std::string& lb_policy_name) {
+    SetString(GRPC_ARG_LB_POLICY_NAME, lb_policy_name);
+  }
+  void SetServiceConfigJSON(const std::string& service_config_json) {
+    SetString(GRPC_ARG_SERVICE_CONFIG, service_config_json);
+  }
+  void SetCompressionAlgorithm(grpc_compression_algorithm algorithm) {
+    SetInt(GRPC_COMPRESSION_CHANNEL_DEFAULT_ALGORITHM, static_cast<int>(algorithm));
   }
 
   // --- egrpc shim internal --------------------------------------------------

@@ -19,12 +19,14 @@
 
 #include "api/client_stream_raw_internal.h"
 #include "api/create_channel_internal.h"
+#include "api/target_parse.h"
 #include "core/call_state.h"
 #include "core/channel_impl.h"
 #include "doctest/doctest.h"
 #include "grpcpp/channel.h"
 #include "grpcpp/client_context.h"
 #include "grpcpp/create_channel.h"
+#include "grpcpp/grpcpp.h"
 #include "grpcpp/impl/client_unary_call.h"
 #include "grpcpp/impl/rpc_method.h"
 #include "grpcpp/security/credentials.h"
@@ -611,6 +613,170 @@ TEST_SUITE("shim_args") {
       egrpc::internal::ShimChannelSetup setup;
       REQUIRE(Setup(args, &setup).ok());
       CHECK(setup.options.client_idle_timeout == c.want);
+    }
+  }
+
+  TEST_CASE("channel_arg_names.h carries upstream's keys") {
+    CHECK(std::string(GRPC_ARG_LB_POLICY_NAME) == "grpc.lb_policy_name");
+    CHECK(std::string(GRPC_ARG_SERVICE_CONFIG) == "grpc.service_config");
+    CHECK(std::string(GRPC_ARG_ENABLE_RETRIES) == "grpc.enable_retries");
+    CHECK(std::string(GRPC_ARG_HTTP2_MAX_PINGS_WITHOUT_DATA) ==
+          "grpc.http2.max_pings_without_data");
+    CHECK(std::string(GRPC_ARG_SECONDARY_USER_AGENT_STRING) == "grpc.secondary_user_agent");
+    CHECK(std::string(GRPC_ARG_MAX_MESSAGE_LENGTH) == GRPC_ARG_MAX_RECEIVE_MESSAGE_LENGTH);
+    CHECK(std::string(GRPC_SSL_SESSION_CACHE_ARG) == "grpc.ssl_session_cache");
+    CHECK(GRPC_TCP_DEFAULT_READ_SLICE_SIZE == 8192);
+  }
+
+  TEST_CASE("compression_types.h matches upstream values") {
+    CHECK(static_cast<int>(GRPC_COMPRESS_NONE) == 0);
+    CHECK(static_cast<int>(GRPC_COMPRESS_DEFLATE) == 1);
+    CHECK(static_cast<int>(GRPC_COMPRESS_GZIP) == 2);
+    CHECK(static_cast<int>(GRPC_COMPRESS_ALGORITHMS_COUNT) == 3);
+    CHECK(std::string(GRPC_COMPRESSION_CHANNEL_DEFAULT_ALGORITHM) ==
+          "grpc.default_compression_algorithm");
+  }
+
+  TEST_CASE("ChannelArguments LB policy, service config, compression: stored and ignored") {
+    grpc::ChannelArguments args;
+    args.SetLoadBalancingPolicyName("round_robin");
+    args.SetServiceConfigJSON(R"({"loadBalancingConfig":[{"round_robin":{}}]})");
+    args.SetCompressionAlgorithm(GRPC_COMPRESS_GZIP);
+    REQUIRE(args.egrpc_strings().count(GRPC_ARG_LB_POLICY_NAME) == 1u);
+    CHECK(args.egrpc_strings().at(GRPC_ARG_LB_POLICY_NAME) == "round_robin");
+    REQUIRE(args.egrpc_strings().count(GRPC_ARG_SERVICE_CONFIG) == 1u);
+    CHECK(args.egrpc_strings().at(GRPC_ARG_SERVICE_CONFIG) ==
+          R"({"loadBalancingConfig":[{"round_robin":{}}]})");
+    CHECK(IntOr(args, GRPC_COMPRESSION_CHANNEL_DEFAULT_ALGORITHM, -1) ==
+          static_cast<int>(GRPC_COMPRESS_GZIP));
+
+    egrpc::internal::ShimChannelSetup setup;
+    REQUIRE(Setup(args, &setup).ok());
+    const egrpc::internal::ChannelOptions defaults;
+    CHECK(setup.options.default_authority.empty());
+    CHECK(setup.options.user_agent_prefix.empty());
+    CHECK(setup.options.max_receive_message_size == defaults.max_receive_message_size);
+    CHECK(setup.options.max_send_message_size == defaults.max_send_message_size);
+
+    // The live channel still reports egrpc's fixed policy / empty config.
+    auto channel = grpc::CreateCustomChannel("127.0.0.1:1", DefaultSsl(), args);
+    REQUIRE(channel != nullptr);
+    CHECK(channel->GetLoadBalancingPolicyName() == "pick_first");
+    CHECK(channel->GetServiceConfigJSON().empty());
+  }
+
+  TEST_CASE("grpc::Version names the mirrored upstream version") {
+    CHECK(grpc::Version() == "1.85.4-egrpc-0.1.0");
+  }
+
+  TEST_CASE("ClientContext peer() and debug_error_string() start empty") {
+    grpc::ClientContext ctx;
+    CHECK(ctx.peer().empty());
+    CHECK(ctx.debug_error_string().empty());
+  }
+
+  TEST_CASE("ClientContext peer(): empty on lame channels, the target when never connected") {
+    {
+      // Lame channel.
+      auto channel = grpc::CreateChannel("bad host:443", DefaultSsl());
+      grpc::ClientContext ctx;
+      std::string response;
+      const grpc::Status s =
+          grpc::internal::BlockingUnaryCallRaw(channel.get(), kUnaryMethod, &ctx, "req", &response);
+      CHECK(s.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+      CHECK(ctx.peer().empty());
+      CHECK(ctx.debug_error_string().empty());
+    }
+    struct Case {
+      const char* host;
+      const char* want_peer;
+    };
+    // Nothing listens on port 1: each call fails UNAVAILABLE without
+    // reaching a connection, so peer() falls back to the channel target
+    // (IPv6 bracketed), as upstream.
+    const Case cases[] = {{"127.0.0.1", "127.0.0.1:1"}, {"::1", "[::1]:1"}};
+    for (const Case& c : cases) {
+      CAPTURE(c.host);
+      egrpc::internal::ChannelOptions opts;
+      opts.connect_timeout = std::chrono::milliseconds(500);
+      auto channel = grpc::Channel::FromImpl(std::make_unique<egrpc::internal::ChannelImpl>(
+          c.host, 1, egrpc::internal::TlsConfig{}, opts));
+      grpc::ClientContext ctx;
+      std::string response;
+      const grpc::Status s =
+          grpc::internal::BlockingUnaryCallRaw(channel.get(), kUnaryMethod, &ctx, "req", &response);
+      CHECK(s.error_code() == grpc::StatusCode::UNAVAILABLE);
+      CHECK(ctx.peer() == c.want_peer);
+
+      grpc::ClientContext sctx;
+      auto raw = grpc::internal::StartServerStreamRaw(channel.get(), kStreamMethod, &sctx, "req");
+      REQUIRE(raw != nullptr);
+      std::string msg;
+      CHECK_FALSE(raw->ReadRaw(&msg));
+      CHECK(raw->Finish().error_code() == grpc::StatusCode::UNAVAILABLE);
+      CHECK(sctx.peer() == c.want_peer);
+    }
+  }
+
+  TEST_CASE("ParseChannelTarget accepts well-formed targets") {
+    struct Case {
+      const char* target;
+      const char* host;
+      uint16_t port;
+    };
+    const Case cases[] = {
+        {"localhost", "localhost", 443},
+        {"localhost:50051", "localhost", 50051},
+        {"dns:///api.example.com:8443", "api.example.com", 8443},
+        {"[::1]", "::1", 443},
+        {"[::1]:50051", "::1", 50051},
+        {"127.0.0.1:1", "127.0.0.1", 1},
+        {"localhost.:443", "localhost.", 443},
+        // An empty port after ':' is the default port, as upstream.
+        {"localhost:", "localhost", 443},
+        {"[::1]:", "::1", 443},
+        {"dns:///localhost:", "localhost", 443},
+    };
+    for (const Case& c : cases) {
+      CAPTURE(c.target);
+      std::string host;
+      uint16_t port = 0;
+      REQUIRE(egrpc::internal::ParseChannelTarget(c.target, &host, &port));
+      CHECK(host == c.host);
+      CHECK(port == c.port);
+    }
+  }
+
+  TEST_CASE("ParseChannelTarget rejects malformed hosts and ports") {
+    const std::string cases[] = {
+        "local host:443",
+        " localhost:443",
+        "localhost :443",
+        "bad\thost:443",
+        "bad\nhost",
+        std::string("bad\x01host:443"),
+        "bad\x7fhost",
+        "a/b:443",
+        "localhost/:443",
+        "[::1/128]:443",
+        "[]:443",
+        ":443",
+        "localhost:0",
+        "localhost:65536",
+        "localhost:44x",
+        "::1",
+        "unix:///tmp/socket",
+        "ipv4:127.0.0.1:443",
+        "",
+    };
+    for (const std::string& target : cases) {
+      CAPTURE(target);
+      std::string host;
+      uint16_t port = 0;
+      CHECK_FALSE(egrpc::internal::ParseChannelTarget(target, &host, &port));
+      egrpc::internal::ShimChannelSetup setup;
+      const grpc::Status s = Setup(grpc::ChannelArguments(), &setup, DefaultSsl(), target);
+      CHECK(s.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
     }
   }
 }  // TEST_SUITE("shim_args")

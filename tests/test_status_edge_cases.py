@@ -4,7 +4,9 @@
   - response metadata over the 16 KiB SETTINGS_MAX_HEADER_LIST_SIZE limit
     → RESOURCE_EXHAUSTED for that call only (the connection survives);
   - RST_STREAM(NO_ERROR) after response headers, no trailers → INTERNAL;
-  - unary OK with zero / two response messages → UNIMPLEMENTED;
+  - unary OK with zero / two response messages → UNIMPLEMENTED; with two
+    messages the server's status otherwise decides (non-OK status → that
+    status, no trailers → the deadline);
   - received `-bin` metadata that is not canonical base64 → INTERNAL for
     that call only;
   - full duplex: a server that stops reading and answers a large upload
@@ -26,7 +28,9 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _OK = 0
 _INVALID_ARGUMENT = 3
+_DEADLINE_EXCEEDED = 4
 _RESOURCE_EXHAUSTED = 8
+_FAILED_PRECONDITION = 9
 _UNIMPLEMENTED = 12
 _INTERNAL = 13
 
@@ -129,6 +133,29 @@ def test_unary_ok_cardinality_violations_are_unimplemented(certs, probe_bin):
     assert kv["CALL2_STATUS"] == str(_UNIMPLEMENTED), msg
     assert kv["CALL2_ORIGIN"] == "local", msg
     assert kv["CALL3_STATUS"] == str(_OK), msg
+
+
+def test_unary_two_messages_surface_the_servers_status(certs, probe_bin):
+    """As upstream, a second unary response message does not end the call
+    early: the server's status decides. Two messages then a non-OK status
+    -> that status; two messages and no trailers at all -> the call waits
+    for its deadline (DEADLINE_EXCEEDED). The connection stays usable."""
+    with H2TestServer(certs.cert, certs.key, mode="edge_cases") as srv:
+        kv, msg = _run_paths(
+            probe_bin, certs, srv.port,
+            ["/test.Edge/TwoMessagesThenError", "/test.Edge/TwoMessagesNoTrailers",
+             _GET_FEATURE],
+            "--deadline-ms", "1000",
+        )
+    assert kv["CALL1_STATUS"] == str(_FAILED_PRECONDITION), msg
+    assert kv["CALL1_ORIGIN"] == "server", msg
+    assert kv["CALL1_MESSAGE"] == "two then error", msg
+    assert kv["CALL2_STATUS"] == str(_DEADLINE_EXCEEDED), msg
+    assert kv["CALL2_ORIGIN"] == "local", msg
+    assert 900 <= int(kv["CALL2_ELAPSED_MS"]) < 3000, msg
+    assert kv["CALL3_STATUS"] == str(_OK), msg
+    assert kv["CALL3_NAME"] == "ok-conn-1", msg
+    assert kv["CONNECT_ATTEMPTS"] == "1", msg
 
 
 def test_malformed_bin_metadata_fails_call_internal(certs, probe_bin):

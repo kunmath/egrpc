@@ -51,8 +51,7 @@ struct ChannelConfig {
   double reconnect_backoff_jitter = 0.2;
   // Backoff resets only after a connection has held READY this long.
   // Also caps the anti-flap window: a connection lost without carrying a call
-  // within min(this, max(initial_reconnect_backoff, 1 s)) of READY counts as
-  // a failed attempt.
+  // within min(this, 1 s) of READY counts as a failed attempt.
   std::chrono::milliseconds ready_stability_threshold{60000};
   // Bound on draining streams after GOAWAY before the connection is replaced.
   std::chrono::milliseconds goaway_drain_timeout{5000};

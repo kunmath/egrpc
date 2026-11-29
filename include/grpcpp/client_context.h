@@ -83,6 +83,17 @@ class ClientContext {
     return recv_trailing_view_;
   }
 
+  // Upstream: the peer address of the call, e.g. "ipv4:127.0.0.1:443" or
+  // "ipv6:[::1]:443". egrpc records the channel's most recent READY
+  // connection when the call completes (unary return / ClientReader::
+  // Finish()); empty before then, for lame channels, and when the channel
+  // never connected.
+  std::string peer() const { return peer_; }
+
+  // Upstream: core's debug string for a failed call. egrpc has no such
+  // string; always empty (the Status message carries the details).
+  std::string debug_error_string() const { return std::string(); }
+
   // --- egrpc internal (M6/M7) ----------------------------------------------
   // True when the completed call's terminal status originated locally
   // (TryCancel, local deadline, transport teardown, shutdown) rather than
@@ -120,6 +131,7 @@ class ClientContext {
   bool egrpc_initial_metadata_received_ = false;
   std::multimap<std::string, std::string> send_initial_metadata_;
   std::string authority_;  // empty = channel default
+  std::string peer_;       // set by the call driver on completion
 
   // Received metadata storage + views into it. multimap nodes are stable,
   // so the views never dangle.

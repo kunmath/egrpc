@@ -164,8 +164,11 @@ constexpr char kGarbageCert[] = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CER
 // Self-signed P-256 server identity with subject CN `cn` and, unless `san`
 // is null, a subjectAltName extension (OpenSSL config syntax, e.g.
 // "IP:127.0.0.1" or "DNS:a.example,DNS:b.example"). Trusted directly as its
-// own CA by the client in the name-check tests.
-Identity MakeServerIdentity(const char* cn, const char* san) {
+// own CA by the client in the name-check tests. `raw_san`, when set, is
+// encoded as the subjectAltName extension verbatim instead (for entries the
+// config syntax cannot express, such as a malformed IP address).
+Identity MakeServerIdentity(const char* cn, const char* san,
+                            const GENERAL_NAMES* raw_san = nullptr) {
   Identity id;
   EVP_PKEY* pkey = EVP_EC_gen("P-256");
   REQUIRE(pkey != nullptr);
@@ -193,6 +196,10 @@ Identity MakeServerIdentity(const char* cn, const char* san) {
     REQUIRE(X509_add_ext(x, ext, -1) == 1);
     X509_EXTENSION_free(ext);
   }
+  if (raw_san != nullptr) {
+    REQUIRE(X509_add1_ext_i2d(x, NID_subject_alt_name, const_cast<GENERAL_NAMES*>(raw_san), 0,
+                              X509V3_ADD_DEFAULT) == 1);
+  }
   REQUIRE(X509_sign(x, pkey, EVP_sha256()) > 0);
 
   BIO* cert_bio = BIO_new(BIO_s_mem());
@@ -204,6 +211,26 @@ Identity MakeServerIdentity(const char* cn, const char* san) {
   X509_free(x);
   EVP_PKEY_free(pkey);
   return id;
+}
+
+// subjectAltName [DNS:localhost, IP:<`ip_len` bytes of 127.0.0.1...>].
+// The caller frees the result with GENERAL_NAMES_free.
+GENERAL_NAMES* LocalhostSanWithIpOfLength(int ip_len) {
+  GENERAL_NAMES* names = GENERAL_NAMES_new();
+  REQUIRE(names != nullptr);
+  GENERAL_NAME* dns = GENERAL_NAME_new();
+  ASN1_IA5STRING* dns_str = ASN1_IA5STRING_new();
+  REQUIRE(ASN1_STRING_set(dns_str, "localhost", -1) == 1);
+  GENERAL_NAME_set0_value(dns, GEN_DNS, dns_str);
+  REQUIRE(sk_GENERAL_NAME_push(names, dns) > 0);
+  GENERAL_NAME* ip = GENERAL_NAME_new();
+  ASN1_OCTET_STRING* ip_str = ASN1_OCTET_STRING_new();
+  const unsigned char bytes[] = {127, 0, 0, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+  REQUIRE(ip_len <= static_cast<int>(sizeof(bytes)));
+  REQUIRE(ASN1_OCTET_STRING_set(ip_str, bytes, ip_len) == 1);
+  GENERAL_NAME_set0_value(ip, GEN_IPADD, ip_str);
+  REQUIRE(sk_GENERAL_NAME_push(names, ip) > 0);
+  return names;
 }
 
 // Loopback TLS server (ALPN h2) presenting `id`: completes handshakes, then
@@ -671,16 +698,16 @@ TEST_SUITE("tls_socket") {
     }
   }
 
-  TEST_CASE("name check: only DNS/URI/email/IP SANs make the CN irrelevant") {
-    SUBCASE("otherName-only SAN: the CN still verifies") {
+  TEST_CASE("name check: any subjectAltName entry makes the CN irrelevant") {
+    // Upstream counts every SAN entry (other types included) toward
+    // disabling the CN fallback.
+    SUBCASE("otherName-only SAN: the CN is ignored") {
       const Identity id = MakeServerIdentity("localhost", "otherName:1.2.3.4;UTF8:egrpc-test");
       LoopbackTlsServer server(id);
       TlsSocket sock;
       REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
-      REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
-      CHECK(sock.error().empty());
-      CHECK(sock.PeerMatchesHost("localhost"));
-      CHECK_FALSE(sock.PeerMatchesHost("other.example"));
+      CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+      CHECK(Contains(sock.error(), "certificate verification failed: hostname mismatch"));
     }
     SUBCASE("URI-only SAN: the CN is ignored") {
       const Identity id = MakeServerIdentity("localhost", "URI:spiffe://test.example/svc");
@@ -780,5 +807,101 @@ TEST_SUITE("tls_socket") {
         CHECK_FALSE(sock.PeerMatchesHost("a.b.test.example"));
       }
     }
+  }
+
+  TEST_CASE("name check: a terminal dot on the certificate entry is dropped") {
+    const Identity id = MakeServerIdentity("unrelated-cn", "DNS:localhost.,DNS:*.test.example.");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+    REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+    CHECK(sock.error().empty());
+    CHECK(sock.PeerMatchesHost("localhost"));
+    CHECK(sock.PeerMatchesHost("localhost."));
+    CHECK(sock.PeerMatchesHost("a.test.example"));
+    CHECK_FALSE(sock.PeerMatchesHost("other.example"));
+  }
+
+  TEST_CASE("name check: matching is case-insensitive") {
+    const Identity id = MakeServerIdentity("unrelated-cn", "DNS:LocalHost,DNS:*.Test.Example");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("LOCALHOST", {server.address()}, TrustOnly(id)));
+    REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+    CHECK(sock.PeerMatchesHost("localhost"));
+    CHECK(sock.PeerMatchesHost("A.TEST.example"));
+    CHECK_FALSE(sock.PeerMatchesHost("localhostx"));
+  }
+
+  TEST_CASE("name check: wildcard rules follow upstream") {
+    const Identity id =
+        MakeServerIdentity("unrelated-cn", "IP:127.0.0.1,DNS:*.test.example,DNS:*,DNS:*.com");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+    REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+    // "*." covers exactly one whole left-most label.
+    CHECK(sock.PeerMatchesHost("a.test.example"));
+    CHECK_FALSE(sock.PeerMatchesHost("a.b.test.example"));
+    CHECK_FALSE(sock.PeerMatchesHost("test.example"));
+    // A bare "*" and a wildcard over a single label ("*.com") never match.
+    CHECK_FALSE(sock.PeerMatchesHost("localhost"));
+    CHECK_FALSE(sock.PeerMatchesHost("example.com"));
+    CHECK_FALSE(sock.PeerMatchesHost("com"));
+  }
+
+  TEST_CASE("name check: IP names match SAN entries exactly") {
+    const Identity id = MakeServerIdentity("127.0.0.3", "IP:127.0.0.1,IP:::1,DNS:127.0.0.2");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+    REQUIRE(DriveConnect(sock) == TlsSocket::IoStatus::kOk);
+    CHECK(sock.PeerMatchesHost("::1"));
+    // An IPv6 zone id is ignored.
+    CHECK(sock.PeerMatchesHost("::1%eth0"));
+    CHECK(sock.PeerMatchesHost("127.0.0.1%lo"));
+    // As upstream, an IP name is compared exactly with the text of every SAN
+    // entry (a DNS entry spelled as an IP too), but never with the CN.
+    CHECK(sock.PeerMatchesHost("127.0.0.2"));
+    CHECK_FALSE(sock.PeerMatchesHost("127.0.0.3"));
+    CHECK_FALSE(sock.PeerMatchesHost("::2"));
+    CHECK_FALSE(sock.PeerMatchesHost("127.0.0.10"));
+  }
+
+  TEST_CASE("name check: an IP mismatch fails the handshake as a hostname mismatch") {
+    const Identity id = MakeServerIdentity("127.0.0.1", "IP:127.0.0.2,DNS:localhost");
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("127.0.0.1", {server.address()}, TrustOnly(id)));
+    CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+    CHECK(Contains(sock.error(), "certificate verification failed: hostname mismatch"));
+    CHECK(Contains(sock.error(), "'127.0.0.1'"));
+    // No SNI is sent for a name that looks like an IP address.
+    CHECK(server.WaitForSni().empty());
+  }
+
+  TEST_CASE("name check: an undecodable IP SAN entry rejects the certificate") {
+    // Upstream fails peer construction on an IP SAN that is neither 4 nor
+    // 16 bytes, so even the valid DNS:localhost entry next to it never
+    // counts.
+    GENERAL_NAMES* bad = LocalhostSanWithIpOfLength(5);
+    const Identity id = MakeServerIdentity("localhost", nullptr, bad);
+    GENERAL_NAMES_free(bad);
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+    CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+    CHECK(Contains(sock.error(), "certificate verification failed: hostname mismatch"));
+
+    // Control: the same certificate shape with a 4-byte IP verifies.
+    GENERAL_NAMES* good = LocalhostSanWithIpOfLength(4);
+    const Identity ok_id = MakeServerIdentity("localhost", nullptr, good);
+    GENERAL_NAMES_free(good);
+    LoopbackTlsServer ok_server(ok_id);
+    TlsSocket ok_sock;
+    REQUIRE(ok_sock.StartConnect("localhost", {ok_server.address()}, TrustOnly(ok_id)));
+    REQUIRE(DriveConnect(ok_sock) == TlsSocket::IoStatus::kOk);
+    CHECK(ok_sock.PeerMatchesHost("localhost"));
+    CHECK(ok_sock.PeerMatchesHost("127.0.0.1"));
   }
 }  // TEST_SUITE("tls_socket")

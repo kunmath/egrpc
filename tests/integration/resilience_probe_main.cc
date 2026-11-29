@@ -31,7 +31,7 @@
 //       multi_addr_prefers_last | multi_addr_once | sticky_tf |
 //       reset_backoff | idle_timeout | preferred_needs_settings |
 //       reset_while_ready | ready_drop_idle | idle_after_cancel |
-//       idle_after_deadline
+//       idle_after_deadline | idle_after_rejected_call
 //
 // Output: line-buffered KEY=VALUE lines on stdout (status codes are numeric
 // gRPC codes, origins are "local" / "server"), ending with DONE=1. Exit 0 when
@@ -1601,6 +1601,38 @@ int RunIdleAfterCancel(const Args& a) { return RunIdleAfterCallRemoval(a, /*by_d
 
 int RunIdleAfterDeadline(const Args& a) { return RunIdleAfterCallRemoval(a, /*by_deadline=*/true); }
 
+// Every call that reaches submission is idle-clock activity, even one
+// rejected there. With --idle-timeout-ms, RequestConnect(); --cancel-after-ms
+// after READY, start a call whose per-call :authority the server certificate
+// does not cover (rejected UNAUTHENTICATED at submission, never sent). The
+// idle close must come a full idle timeout after that rejection.
+int RunIdleAfterRejectedCall(const Args& a) {
+  auto ch = MakeChannel(a, MakeOptions(a));
+  ch->RequestConnect();
+  const bool ready =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kReady; });
+  std::printf("READY=%d\n", ready ? 1 : 0);
+  const auto t_ready = Clock::now();
+  std::this_thread::sleep_until(t_ready + milliseconds(a.cancel_after_ms));
+  auto h = ch->StartCall(CallMode::kUnary, kGetFeature, PointBytes(), {}, DeadlineIn(a.deadline_ms),
+                         /*preallocated_id=*/0, /*prebound_completion=*/nullptr,
+                         /*wait_for_ready=*/false, "wrong-host.example");
+  const auto& r = h.completion->Wait();
+  const auto t_rejected = Clock::now();
+  std::printf("CALL_STATUS=%d\n", Code(r));
+  std::printf("CALL_ORIGIN=%s\n", OriginName(r.origin));
+  std::printf("CALL_MESSAGE=%s\n", OneLine(r.message).c_str());
+  std::printf("REJECTED_AFTER_READY_MS=%lld\n", static_cast<long long>(MsSince(t_ready)));
+  std::printf("STATE_AT_REJECTION=%s\n", StateName(ch->state()));
+  const bool went_idle =
+      PollUntil([&] { return ch->state() == ChannelImpl::ConnectivityState::kIdle; });
+  std::printf("WENT_IDLE=%d\n", went_idle ? 1 : 0);
+  std::printf("IDLE_AFTER_REJECTION_MS=%lld\n", static_cast<long long>(MsSince(t_rejected)));
+  std::printf("CONNECT_ATTEMPTS=%llu\n", static_cast<unsigned long long>(ch->connect_attempts()));
+  ch->Shutdown();
+  return 0;
+}
+
 bool ParseArgs(int argc, char** argv, Args* a) {
   for (int i = 1; i < argc; ++i) {
     const std::string flag = argv[i];
@@ -1721,6 +1753,7 @@ int main(int argc, char** argv) {
       {"ready_drop_idle", RunReadyDropIdle},
       {"idle_after_cancel", RunIdleAfterCancel},
       {"idle_after_deadline", RunIdleAfterDeadline},
+      {"idle_after_rejected_call", RunIdleAfterRejectedCall},
   };
   for (const auto& m : kModes) {
     if (a.mode == m.first) {

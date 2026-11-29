@@ -12,3 +12,13 @@
 #include <grpcpp/support/status.h>
 #include <grpcpp/support/string_ref.h>
 #include <grpcpp/support/sync_stream.h>
+
+#include <string>
+
+namespace grpc {
+
+// Upstream: the gRPC library version. egrpc reports the upstream grpc++
+// version it mirrors plus its own: "1.85.4-egrpc-0.1.0".
+std::string Version();
+
+}  // namespace grpc

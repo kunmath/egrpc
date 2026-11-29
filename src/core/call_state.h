@@ -129,6 +129,16 @@ class CallCompletion {
   // True once the call has reached CLOSED (may still have queued messages to
   // drain in streaming mode unless DiscardQueued was called).
   bool is_done() const;
+  // Peer of the call (upstream ClientContext::peer()): the connection it was
+  // submitted on, else the channel target. Any thread.
+  void SetPeer(std::string peer) {
+    std::lock_guard<std::mutex> lock(mu_);
+    peer_ = std::move(peer);
+  }
+  std::string peer() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return peer_;
+  }
 
   // Discards any unread queued streaming messages.
   void DiscardQueued();
@@ -164,6 +174,7 @@ class CallCompletion {
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  std::string peer_;
   bool cancel_requested_ = false;
   bool initial_metadata_ready_ = false;
   Http2Session::HeaderList initial_metadata_;
