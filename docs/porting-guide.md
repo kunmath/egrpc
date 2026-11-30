@@ -155,9 +155,11 @@ v0.1 is TLS-only (ALPN `h2`). `grpc::InsecureChannelCredentials()` compiles,
 but `CreateChannel` returns a lame channel whose calls fail with
 `UNIMPLEMENTED`. Targets accept `host`, `host:port`, `dns:///host:port` and
 `[ipv6]:port`; the port defaults to 443, also when it is empty after the
-`:` (`"localhost:"`, `"[::1]:"`), as upstream. Other schemes and a host
-containing ASCII control characters, whitespace or `/` yield an
-`INVALID_ARGUMENT` lame channel.
+`:` (`"localhost:"`, `"[::1]:"`), as upstream. Other schemes, a host
+containing ASCII control characters, whitespace or `/`, and brackets that do
+not hold an IPv6 address (`"[localhost]:443"`, as upstream's `SplitHostPort`)
+yield an `INVALID_ARGUMENT` lame channel; a malformed bracketed per-call
+`set_authority` fails `UNAUTHENTICATED` at the call-host check.
 
 Certificate hostname verification is a port of upstream's matcher
 (`tsi_ssl_peer_matches_name` / `grpc_ssl_host_matches_name`). OpenSSL only
@@ -250,14 +252,29 @@ an `INVALID_ARGUMENT` lame channel.
   IPv4-mapped IPv6 address is reported as `ipv4:`). A call that never
   reached a connection (e.g. it failed `UNAVAILABLE` while connecting)
   reports the channel target `"host:port"` (IPv6 bracketed:
-  `"[::1]:443"`), like upstream's target fallback. It is recorded when the
-  call completes (unary return, `ClientReader::Finish()`) and is `""`
-  before that and on lame channels; upstream also reports it while the
-  call is in flight.
+  `"[::1]:443"`); upstream's fallback is its canonical target
+  (`"dns:///host:port"`). A nonzero IPv6 scope id is included as
+  `%25<id>`. It is recorded when the call completes (unary return,
+  `ClientReader::Finish()`) and is `""` before that and on lame channels
+  (upstream also reports it while the call is in flight, and the raw
+  target on lame channels). `peer()` is safe to call from any thread.
 - `ClientContext::debug_error_string()` always returns `""`; the `Status`
   message carries the details.
 - `grpc::Version()` (`<grpcpp/grpcpp.h>`) returns `"1.85.4-egrpc-0.1.0"`:
   the upstream grpc++ version egrpc mirrors, plus egrpc's own.
+
+### Other `ClientContext` members and remaining API gaps
+
+- `set_fail_fast(bool)` (deprecated upstream) is `set_wait_for_ready(!b)`.
+- `set_compression_algorithm` / `compression_algorithm` store the value and
+  are otherwise ignored (egrpc never compresses); `set_initial_metadata_corked`
+  is a no-op (HEADERS and the single request message always go together).
+- Not provided, so code using them does not compile: call credentials
+  (`ClientContext::set_credentials`, `auth_context`, `AccessTokenCredentials`,
+  `MetadataCredentialsFromPlugin`, `CompositeChannelCredentials`, ...) and
+  `ChannelArguments::SetPointer`, `SetResourceQuota`, `SetSocketMutator`,
+  `SetGrpclbFallbackTimeout`, `SetChannelArgs`. For per-RPC bearer tokens use
+  `ctx.AddMetadata("authorization", "Bearer <token>")` on each call.
 
 ### Connectivity state
 

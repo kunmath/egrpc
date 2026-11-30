@@ -641,8 +641,11 @@ TEST_SUITE("tls_socket") {
     CHECK(AuthorityHost("127.0.0.1:50051") == "127.0.0.1");
     CHECK(AuthorityHost("h:") == "h");
     CHECK(AuthorityHost("") == "");
-    // Unterminated bracket: returned unchanged.
-    CHECK(AuthorityHost("[::1") == "[::1");
+    // Malformed bracket forms (upstream SplitHostPort rejects them): empty.
+    CHECK(AuthorityHost("[::1").empty());
+    CHECK(AuthorityHost("[localhost]:443").empty());
+    CHECK(AuthorityHost("[localhost]").empty());
+    CHECK(AuthorityHost("[::1]garbage").empty());
   }
 
   // --- Certificate name checks (upstream tsi_ssl_peer_matches_name) --------

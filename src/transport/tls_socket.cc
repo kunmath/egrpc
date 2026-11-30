@@ -151,6 +151,21 @@ bool CertMatchesName(X509* cert, const std::string& peer_name) {
   if (name.empty()) return false;
   const bool like_ip = LooksLikeIpAddress(name);
 
+  // Upstream builds the whole peer first: an undecodable first CN fails the
+  // handshake even when a SAN would match.
+  bool has_cn = false;
+  std::string cn;
+  if (X509_NAME* subject = X509_get_subject_name(cert)) {
+    const int cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (cn_index >= 0) {
+      const X509_NAME_ENTRY* cn_entry = X509_NAME_get_entry(subject, cn_index);
+      if (cn_entry == nullptr || !Asn1ToUtf8(X509_NAME_ENTRY_get_data(cn_entry), &cn)) {
+        return false;
+      }
+      has_cn = true;
+    }
+  }
+
   size_t san_count = 0;
   bool matched = false;
   std::unique_ptr<GENERAL_NAMES, GeneralNamesFree> names(
@@ -183,16 +198,7 @@ bool CertMatchesName(X509* cert, const std::string& peer_name) {
     }
   }
   if (matched) return true;
-  if (san_count != 0 || like_ip) return false;
-
-  X509_NAME* subject = X509_get_subject_name(cert);
-  if (subject == nullptr) return false;
-  const int cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
-  if (cn_index < 0) return false;
-  const X509_NAME_ENTRY* cn_entry = X509_NAME_get_entry(subject, cn_index);
-  if (cn_entry == nullptr) return false;
-  std::string cn;
-  if (!Asn1ToUtf8(X509_NAME_ENTRY_get_data(cn_entry), &cn)) return false;
+  if (san_count != 0 || like_ip || !has_cn) return false;
   return DoesEntryMatchName(cn, name);
 }
 
@@ -612,8 +618,14 @@ std::string WithoutRootDot(std::string name) {
 
 std::string AuthorityHost(const std::string& authority) {
   if (!authority.empty() && authority[0] == '[') {
+    // Upstream SplitHostPort: "[host]" or "[host]:port", where the bracketed
+    // host must contain ':' (an IPv6 literal); anything else is malformed.
     const size_t close = authority.find(']');
-    return close == std::string::npos ? authority : authority.substr(1, close - 1);
+    if (close == std::string::npos) return {};
+    if (close + 1 < authority.size() && authority[close + 1] != ':') return {};
+    std::string host = authority.substr(1, close - 1);
+    if (host.find(':') == std::string::npos) return {};
+    return host;
   }
   const size_t colon = authority.find(':');
   if (colon != std::string::npos && authority.find(':', colon + 1) == std::string::npos) {

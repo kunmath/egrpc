@@ -81,6 +81,55 @@ TEST_SUITE("shim_args") {
     CHECK_FALSE(ctx.wait_for_ready());
   }
 
+  TEST_CASE("CreateCustomChannel setup: malformed bracketed SSL override is INVALID_ARGUMENT") {
+    for (const char* bad : {"[localhost]", "[::1", "[::1]x"}) {
+      CAPTURE(bad);
+      grpc::ChannelArguments args;
+      args.SetSslTargetNameOverride(bad);
+      egrpc::internal::ShimChannelSetup setup;
+      CHECK(Setup(args, &setup).error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    }
+  }
+
+  TEST_CASE("ClientContext set_fail_fast is the inverse of set_wait_for_ready") {
+    grpc::ClientContext ctx;
+    ctx.set_fail_fast(false);
+    CHECK(ctx.wait_for_ready());
+    ctx.set_fail_fast(true);
+    CHECK_FALSE(ctx.wait_for_ready());
+    ctx.set_wait_for_ready(true);
+    ctx.set_fail_fast(true);
+    CHECK_FALSE(ctx.wait_for_ready());
+  }
+
+  TEST_CASE("ClientContext compression algorithm is stored; corking is a no-op") {
+    grpc::ClientContext ctx;
+    CHECK(ctx.compression_algorithm() == GRPC_COMPRESS_NONE);
+    ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+    CHECK(ctx.compression_algorithm() == GRPC_COMPRESS_GZIP);
+    ctx.set_compression_algorithm(GRPC_COMPRESS_DEFLATE);
+    CHECK(ctx.compression_algorithm() == GRPC_COMPRESS_DEFLATE);
+    ctx.set_initial_metadata_corked(true);
+    ctx.set_initial_metadata_corked(false);
+    CHECK_FALSE(ctx.wait_for_ready());
+  }
+
+  TEST_CASE("ClientContext additions do not change call behavior") {
+    // A pre-cancelled call on a live channel still fails CANCELLED locally
+    // with compression and corking set (both ignored).
+    std::shared_ptr<grpc::Channel> channel = MakeIdleChannel();
+    grpc::ClientContext ctx;
+    ctx.set_compression_algorithm(GRPC_COMPRESS_GZIP);
+    ctx.set_initial_metadata_corked(true);
+    ctx.set_fail_fast(true);
+    ctx.TryCancel();
+    std::string response;
+    const grpc::Status s =
+        grpc::internal::BlockingUnaryCallRaw(channel.get(), kUnaryMethod, &ctx, "req", &response);
+    CHECK(s.error_code() == grpc::StatusCode::CANCELLED);
+    CHECK(ctx.egrpc_status_is_local());
+  }
+
   TEST_CASE("ClientContext egrpc_status_is_local defaults to false") {
     grpc::ClientContext ctx;
     CHECK_FALSE(ctx.egrpc_status_is_local());
@@ -759,6 +808,13 @@ TEST_SUITE("shim_args") {
         "a/b:443",
         "localhost/:443",
         "[::1/128]:443",
+        // Brackets must hold an IPv6 literal (upstream SplitHostPort).
+        "[localhost]:443",
+        "[localhost]",
+        "[127.0.0.1]:443",
+        "dns:///[localhost]:443",
+        "[::1]garbage",
+        "[::1",
         "[]:443",
         ":443",
         "localhost:0",

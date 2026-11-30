@@ -117,8 +117,11 @@ std::string FormatPeerAddress(const ResolvedAddress& ra) {
       return std::string("ipv4:") + buf + ":" + std::to_string(port);
     }
     if (inet_ntop(AF_INET6, &a->sin6_addr, buf, sizeof(buf)) == nullptr) return {};
-    // Upstream builds a URI whose path percent-encodes the brackets.
-    return std::string("ipv6:%5B") + buf + "%5D:" + std::to_string(port);
+    // Upstream builds a URI whose path percent-encodes the brackets and the
+    // '%' of a nonzero scope id.
+    std::string host = buf;
+    if (a->sin6_scope_id != 0) host += "%25" + std::to_string(a->sin6_scope_id);
+    return "ipv6:%5B" + host + "%5D:" + std::to_string(port);
   }
   return {};
 }
@@ -760,11 +763,10 @@ void ChannelImpl::StartSession() {
     }
     if (state_ == ConnectivityState::kConnecting) {
       // Peer first, so a thread woken by the READY transition sees it.
+      peer_address_.clear();
       if (connected_address_index_ < attempt_addresses_.size()) {
         preferred_address_ = attempt_addresses_[connected_address_index_];
-        std::string peer = FormatPeerAddress(*preferred_address_);
-        std::lock_guard<std::mutex> lock(peer_mu_);
-        peer_address_ = std::move(peer);
+        peer_address_ = FormatPeerAddress(*preferred_address_);
       }
       SetState(ConnectivityState::kReady);
       last_call_activity_ = steady_clock::now();
@@ -1169,10 +1171,7 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
     return;
   }
   call->OnSubmitted(stream_id);
-  {
-    std::lock_guard<std::mutex> lock(peer_mu_);
-    if (!peer_address_.empty()) pc.completion->SetPeer(peer_address_);
-  }
+  if (!peer_address_.empty()) pc.completion->SetPeer(peer_address_);
   connection_carried_call_ = true;
   last_call_activity_ = steady_clock::now();
   active_calls_.emplace(cid, std::move(call));

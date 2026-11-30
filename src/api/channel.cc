@@ -242,7 +242,7 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
 
     if (context_ != nullptr) {
       context_->UnbindCancel();
-      context_->peer_ = completion_->peer();
+      context_->SetPeer(completion_->peer());
       // A local override (e.g. a response that failed to parse) wins over
       // whatever terminal status the wire produced.
       context_->egrpc_status_is_local_ =
@@ -415,7 +415,7 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
                          context->wait_for_ready_, context->authority_);
   const egrpc::internal::CallCompletion::Result& result = completion->Wait();
   context->UnbindCancel();
-  context->peer_ = completion->peer();
+  context->SetPeer(completion->peer());
   context->egrpc_status_is_local_ = (result.origin == egrpc::internal::StatusOrigin::kLocal);
   if (completion->initial_metadata_received()) context->egrpc_initial_metadata_received_ = true;
 

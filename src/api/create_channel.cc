@@ -22,9 +22,9 @@
 namespace egrpc {
 namespace internal {
 
-// "host:port", "host" (⇒ 443), optionally prefixed dns:///; bracketed IPv6.
-// An empty port after ':' and hosts with ASCII controls, whitespace, or '/'
-// are rejected.
+// "host:port", "host" (⇒ 443; also after an empty ":"), optionally prefixed
+// dns:///; bracketed IPv6 (the brackets must hold an address with ':'). Hosts
+// with ASCII controls, whitespace, or '/' are rejected.
 bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* port) {
   std::string rest = target;
   constexpr char kDnsPrefix[] = "dns:///";
@@ -40,6 +40,7 @@ bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* 
     const size_t close = rest.find(']');
     if (close == std::string::npos) return false;
     *host = rest.substr(1, close - 1);
+    if (host->find(':') == std::string::npos) return false;  // "[localhost]", as upstream
     if (close + 1 < rest.size()) {
       if (rest[close + 1] != ':') return false;
       port_part = rest.substr(close + 2);  // "[::1]:" → default port, as upstream
@@ -188,8 +189,16 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
                   "invalid channel argument " GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
                   ": name must not contain ASCII control characters");
   }
-  // An override that is only a port (":443") names no host: treat as unset.
-  if (name_override != nullptr && AuthorityHost(*name_override).empty()) name_override = nullptr;
+  // A malformed bracketed override ("[localhost]", "[::1") is an error; one
+  // that is only a port (":443") names no host and is treated as unset.
+  if (name_override != nullptr && AuthorityHost(*name_override).empty()) {
+    if ((*name_override)[0] == '[') {
+      return Status(StatusCode::INVALID_ARGUMENT,
+                    "invalid channel argument " GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
+                    ": malformed bracketed host");
+    }
+    name_override = nullptr;
+  }
   if (name_override != nullptr) {
     // SNI / certificate verification take a bare host name: drop any
     // ":port" and IPv6 brackets.

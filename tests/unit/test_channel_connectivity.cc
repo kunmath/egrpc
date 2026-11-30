@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -281,6 +282,29 @@ std::vector<std::string> Values(const std::multimap<grpc::string_ref, grpc::stri
   return out;
 }
 
+// Runs `drive` (which completes a call on `ctx`) on one thread while this
+// thread reads ctx.peer() in a tight loop until it is done. TSan regression:
+// peer() and the call driver's publication must be synchronized. Returns the
+// final peer().
+std::string PeerWhileCallCompletes(grpc::ClientContext* ctx, const std::function<void()>& drive) {
+  std::atomic<bool> start{false};
+  std::atomic<bool> done{false};
+  std::thread caller([&] {
+    while (!start.load(std::memory_order_acquire)) {
+    }
+    drive();
+    done.store(true, std::memory_order_release);
+  });
+  start.store(true, std::memory_order_release);
+  size_t reads = 0;
+  while (!done.load(std::memory_order_acquire)) {
+    reads += ctx->peer().size() + 1;
+  }
+  caller.join();
+  CHECK(reads > 0);
+  return ctx->peer();
+}
+
 }  // namespace
 
 TEST_SUITE("channel_connectivity") {
@@ -506,5 +530,65 @@ TEST_SUITE("channel_connectivity") {
     const grpc::Channel& const_live = *live;
     CHECK(const_live.GetLoadBalancingPolicyName() == "pick_first");
     CHECK(const_live.GetServiceConfigJSON().empty());
+  }
+
+  TEST_CASE("ClientContext::peer() is safe to read while the call completes") {
+    static const grpc::internal::RpcMethod kStream("/pkg.Svc/Stream",
+                                                   grpc::internal::RpcMethod::SERVER_STREAMING);
+    FakeGrpcServer server;
+    auto channel = MakeChannel("127.0.0.1", server.port());
+    const std::string want = "ipv4:127.0.0.1:" + std::to_string(server.port());
+    for (int i = 0; i < 5; ++i) {
+      CAPTURE(i);
+      {
+        // Server streaming: one thread drains and Finish()es.
+        grpc::ClientContext ctx;
+        ctx.set_deadline(In(5000));
+        auto reader = grpc::internal::StartServerStreamRaw(channel.get(), kStream, &ctx, "");
+        REQUIRE(reader != nullptr);
+        grpc::Status status;
+        const std::string peer = PeerWhileCallCompletes(&ctx, [&] {
+          std::string response;
+          while (reader->ReadRaw(&response)) {
+          }
+          status = reader->Finish();
+        });
+        CHECK(status.error_code() == grpc::StatusCode::UNIMPLEMENTED);  // server's grpc-status 12
+        CHECK(peer == want);
+      }
+      {
+        // Unary: the blocking call runs on the other thread.
+        grpc::ClientContext ctx;
+        grpc::Status status;
+        const std::string peer =
+            PeerWhileCallCompletes(&ctx, [&] { status = Unary(channel.get(), &ctx); });
+        CHECK(status.error_code() == grpc::StatusCode::UNIMPLEMENTED);
+        CHECK(peer == want);
+      }
+    }
+  }
+
+  TEST_CASE("ClientContext::peer() is safe to read while a never-connected call completes") {
+    // Reference reproducer: nothing listens, the stream fails UNAVAILABLE and
+    // peer() falls back to the channel target.
+    static const grpc::internal::RpcMethod kStream("/pkg.Svc/Stream",
+                                                   grpc::internal::RpcMethod::SERVER_STREAMING);
+    auto channel = MakeChannel("127.0.0.1", 1);
+    for (int i = 0; i < 3; ++i) {
+      CAPTURE(i);
+      grpc::ClientContext ctx;
+      ctx.set_deadline(In(2000));
+      auto reader = grpc::internal::StartServerStreamRaw(channel.get(), kStream, &ctx, "");
+      REQUIRE(reader != nullptr);
+      grpc::Status status;
+      const std::string peer = PeerWhileCallCompletes(&ctx, [&] {
+        std::string response;
+        while (reader->ReadRaw(&response)) {
+        }
+        status = reader->Finish();
+      });
+      CHECK(status.error_code() == grpc::StatusCode::UNAVAILABLE);
+      CHECK(peer == "127.0.0.1:1");
+    }
   }
 }

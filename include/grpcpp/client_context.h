@@ -5,6 +5,7 @@
 // works both before the RPC starts and mid-flight.
 #pragma once
 
+#include <grpc/impl/compression_types.h>
 #include <grpcpp/support/string_ref.h>
 
 #include <chrono>
@@ -48,6 +49,18 @@ class ClientContext {
   // failing fast with UNAVAILABLE; it still honors the deadline and
   // TryCancel(). Default false (fail-fast), matching upstream.
   void set_wait_for_ready(bool wait_for_ready) { wait_for_ready_ = wait_for_ready; }
+  // Upstream (deprecated): fail_fast == !wait_for_ready.
+  void set_fail_fast(bool fail_fast) { set_wait_for_ready(!fail_fast); }
+
+  // Upstream compression knobs: stored and ignored (egrpc never compresses;
+  // compression is out of scope, design §5.1).
+  void set_compression_algorithm(grpc_compression_algorithm algorithm) {
+    compression_algorithm_ = algorithm;
+  }
+  grpc_compression_algorithm compression_algorithm() const { return compression_algorithm_; }
+  // Upstream: delays sending initial metadata until the first message. egrpc
+  // always sends HEADERS and the single request message together; a no-op.
+  void set_initial_metadata_corked(bool /*corked*/) {}
   bool wait_for_ready() const { return wait_for_ready_; }
 
   // Overrides the :authority pseudo-header for this call only (default: the
@@ -84,11 +97,14 @@ class ClientContext {
   }
 
   // Upstream: the peer address of the call, e.g. "ipv4:127.0.0.1:443" or
-  // "ipv6:[::1]:443". egrpc records the channel's most recent READY
-  // connection when the call completes (unary return / ClientReader::
-  // Finish()); empty before then, for lame channels, and when the channel
-  // never connected.
-  std::string peer() const { return peer_; }
+  // "ipv6:%5B::1%5D:443": the connection the call was submitted on, else the
+  // channel target ("host:port") if it never reached one. Published when the
+  // call completes (unary return / ClientReader::Finish()); empty before
+  // then and for lame channels. Thread-safe.
+  std::string peer() const {
+    std::lock_guard<std::mutex> lock(peer_mu_);
+    return peer_;
+  }
 
   // Upstream: core's debug string for a failed call. egrpc has no such
   // string; always empty (the Status message carries the details).
@@ -120,6 +136,11 @@ class ClientContext {
     return false;
   }
 
+  void SetPeer(std::string peer) {
+    std::lock_guard<std::mutex> lock(peer_mu_);
+    peer_ = std::move(peer);
+  }
+
   void UnbindCancel() {
     std::lock_guard<std::mutex> lock(cancel_mu_);
     cancel_fn_.reset();
@@ -131,7 +152,11 @@ class ClientContext {
   bool egrpc_initial_metadata_received_ = false;
   std::multimap<std::string, std::string> send_initial_metadata_;
   std::string authority_;  // empty = channel default
-  std::string peer_;       // set by the call driver on completion
+  // Set by the call driver on completion (SetPeer); read by peer() from any
+  // thread.
+  mutable std::mutex peer_mu_;
+  std::string peer_;
+  grpc_compression_algorithm compression_algorithm_ = GRPC_COMPRESS_NONE;
 
   // Received metadata storage + views into it. multimap nodes are stable,
   // so the views never dangle.
