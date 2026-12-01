@@ -592,12 +592,37 @@ def test_peer_falls_back_to_target_when_never_connected(shim_tls_bin, certs):
 
 @pytest.mark.parametrize("target", [
     "local host:443", "bad\thost:443", "a/b:443", "bad\x01host",
+    # Brackets must hold an IPv6 literal (upstream SplitHostPort).
+    "[localhost]:443", "[127.0.0.1]:443",
 ])
 def test_malformed_target_is_invalid_argument_and_has_no_peer(shim_tls_bin, certs, target):
-    """Hosts with ASCII controls, whitespace or '/' give a lame channel
-    failing every call INVALID_ARGUMENT locally; peer() stays empty."""
+    """Hosts with ASCII controls, whitespace or '/', and brackets around a
+    non-IPv6 host, give a lame channel failing every call INVALID_ARGUMENT
+    locally; peer() stays empty."""
     code, message, out, msg = _run_shim(shim_tls_bin, target, "--ca", certs.cert)
     assert code == 3, msg
     assert "unsupported channel target" in message, msg
     assert "local=1" in msg, msg
     assert _line_value(out, "PEER") == "", msg
+
+
+def test_malformed_bracketed_call_authority_fails_call_host_check(shim_tls_bin, multi_san_certs):
+    """Upstream SplitHostPort: a bracketed authority must be an IPv6 literal,
+    optionally followed by ":port". "[localhost]:443" or "[::1]garbage" has
+    no valid host, so the call-host check fails the call UNAUTHENTICATED
+    locally, even though the certificate covers localhost; a well-formed
+    authority on the same channel works."""
+    c = multi_san_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "localhost:{}".format(srv.port)
+        for authority in ("[localhost]:443", "[localhost]", "[localhost]garbage",
+                          "[::1]garbage", "[::1"):
+            code, message, _, msg = _run_shim(
+                shim_tls_bin, target, "--ca", c.cert, "--call-authority", authority)
+            assert code == _UNAUTHENTICATED, (authority, msg)
+            assert 'call host "" does not match SSL server name' in message, msg
+            assert "local=1" in msg, msg
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert, "--call-authority", "localhost:443")
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg

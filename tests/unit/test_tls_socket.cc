@@ -167,8 +167,10 @@ constexpr char kGarbageCert[] = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CER
 // own CA by the client in the name-check tests. `raw_san`, when set, is
 // encoded as the subjectAltName extension verbatim instead (for entries the
 // config syntax cannot express, such as a malformed IP address).
-Identity MakeServerIdentity(const char* cn, const char* san,
-                            const GENERAL_NAMES* raw_san = nullptr) {
+// `cn_type` is the ASN.1 type of the CN value (default: an ASCII string
+// OpenSSL encodes as usual; e.g. V_ASN1_BIT_STRING for an undecodable CN).
+Identity MakeServerIdentity(const char* cn, const char* san, const GENERAL_NAMES* raw_san = nullptr,
+                            int cn_type = MBSTRING_ASC) {
   Identity id;
   EVP_PKEY* pkey = EVP_EC_gen("P-256");
   REQUIRE(pkey != nullptr);
@@ -180,8 +182,8 @@ Identity MakeServerIdentity(const char* cn, const char* san,
   X509_gmtime_adj(X509_getm_notAfter(x), 3600);
   X509_set_pubkey(x, pkey);
   X509_NAME* name = X509_get_subject_name(x);
-  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn),
-                             -1, -1, 0);
+  REQUIRE(X509_NAME_add_entry_by_txt(name, "CN", cn_type,
+                                     reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) == 1);
   X509_set_issuer_name(x, name);
   X509V3_CTX v3;
   X509V3_set_ctx_nodb(&v3);
@@ -906,5 +908,25 @@ TEST_SUITE("tls_socket") {
     REQUIRE(DriveConnect(ok_sock) == TlsSocket::IoStatus::kOk);
     CHECK(ok_sock.PeerMatchesHost("localhost"));
     CHECK(ok_sock.PeerMatchesHost("127.0.0.1"));
+  }
+
+  TEST_CASE("name check: an undecodable CN rejects the certificate even when a SAN matches") {
+    // A CN whose value is a BIT STRING cannot be converted to UTF-8; upstream
+    // fails peer construction, so the matching DNS:localhost SAN never
+    // counts.
+    const Identity id =
+        MakeServerIdentity("localhost", "DNS:localhost,IP:127.0.0.1", nullptr, V_ASN1_BIT_STRING);
+    LoopbackTlsServer server(id);
+    TlsSocket sock;
+    REQUIRE(sock.StartConnect("localhost", {server.address()}, TrustOnly(id)));
+    CHECK(DriveConnect(sock) == TlsSocket::IoStatus::kError);
+    CHECK(Contains(sock.error(), "certificate verification failed: hostname mismatch"));
+
+    // Control: the same SANs with an ordinary CN verify.
+    const Identity ok_id = MakeServerIdentity("localhost", "DNS:localhost,IP:127.0.0.1");
+    LoopbackTlsServer ok_server(ok_id);
+    TlsSocket ok_sock;
+    REQUIRE(ok_sock.StartConnect("localhost", {ok_server.address()}, TrustOnly(ok_id)));
+    CHECK(DriveConnect(ok_sock) == TlsSocket::IoStatus::kOk);
   }
 }  // TEST_SUITE("tls_socket")

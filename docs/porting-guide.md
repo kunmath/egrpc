@@ -217,13 +217,17 @@ auto channel = grpc::CreateChannel("api.example.com:443", grpc::SslCredentials(s
   (`GRPC_SSL_TARGET_NAME_OVERRIDE_ARG`) uses `name` instead of the target host
   for SNI and for certificate hostname verification. Any `:port` suffix and
   IPv6 brackets are stripped for TLS (`"foo.test:8443"` verifies
-  `foo.test`). It wins over `GRPC_ARG_DEFAULT_AUTHORITY` for TLS, and also
+  `foo.test`); brackets around anything but an IPv6 literal
+  (`"[localhost]"`, or an unterminated `"[::1"`) yield an
+  `INVALID_ARGUMENT` lame channel, as upstream's `SplitHostPort`. It wins over `GRPC_ARG_DEFAULT_AUTHORITY` for TLS, and also
   becomes the default `:authority`, verbatim, when
   `GRPC_ARG_DEFAULT_AUTHORITY` is not set. An empty override is ignored
   (treated as unset). Upstream documents it as a testing knob; prefer
   certificates that match the real host name.
 - `grpc::ClientContext::set_authority(authority)` overrides `:authority` for
-  a single call (unary or server-streaming).
+  a single call (unary or server-streaming). A malformed bracketed authority
+  (`"[localhost]:443"`, `"[::1]garbage"`) has no host, so the check below
+  fails the call `UNAUTHENTICATED`.
 - As upstream (`SslCheckCallHost`), **every** call's `:authority` — the
   per-call one, else the channel default (`GRPC_ARG_DEFAULT_AUTHORITY`, the
   override, or `host:port`) — is checked: its host must be covered by the
@@ -254,7 +258,8 @@ an `INVALID_ARGUMENT` lame channel.
   reports the channel target `"host:port"` (IPv6 bracketed:
   `"[::1]:443"`); upstream's fallback is its canonical target
   (`"dns:///host:port"`). A nonzero IPv6 scope id is included as
-  `%25<id>`. It is recorded when the call completes (unary return,
+  `%25<id>` inside the encoded brackets (`"ipv6:%5Bfe80::1%252%5D:443"`).
+  It is recorded when the call completes (unary return,
   `ClientReader::Finish()`) and is `""` before that and on lame channels
   (upstream also reports it while the call is in flight, and the raw
   target on lame channels). `peer()` is safe to call from any thread.
