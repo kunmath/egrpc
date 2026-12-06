@@ -146,6 +146,7 @@ TEST_SUITE("credentials_compat") {
     SUBCASE("illegal metadata key or value maps to UNAVAILABLE") {
       const std::vector<std::pair<std::string, std::string>> bad_pairs = {
           {"", "val"},
+          {"-bin", std::string("\x00\x01", 2)},
           {"Upper-Case", "val"},
           {":authority", "evil.example"},
           {"content-type", "text/plain"},
@@ -270,19 +271,64 @@ TEST_SUITE("credentials_compat") {
       CHECK(calls->load() == 0);
     }
 
-    SUBCASE("slow plugin exceeding deadline fails locally with DEADLINE_EXCEEDED") {
-      auto plugin = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+    SUBCASE("slow failing plugin does not mask deadline expiry or cancellation") {
+      auto per_call_runs = std::make_shared<std::atomic<int>>(0);
+      auto failing_plugin = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+          nullptr, std::multimap<std::string, std::string>{},
+          grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "slow-err"),
+          std::chrono::milliseconds(40)));
+      auto second_plugin = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+          nullptr, std::multimap<std::string, std::string>{{"x-k2", "v2"}}, grpc::Status::OK,
+          std::chrono::milliseconds(0), per_call_runs));
+      auto ch = grpc::CreateChannel(
+          "127.0.0.1:1", grpc::CompositeChannelCredentials(DefaultSsl(), failing_plugin));
+      {
+        grpc::ClientContext ctx;
+        ctx.set_credentials(second_plugin);
+        ctx.set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+        std::string resp;
+        const grpc::Status s =
+            grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
+        CHECK(s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(ctx.egrpc_status_is_local());
+        CHECK(per_call_runs->load() == 0);
+      }
+      {
+        grpc::ClientContext ctx;
+        ctx.set_credentials(second_plugin);
+        std::thread canceller([&ctx] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          ctx.TryCancel();
+        });
+        std::string resp;
+        const grpc::Status s =
+            grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
+        canceller.join();
+        CHECK(s.error_code() == grpc::StatusCode::CANCELLED);
+        CHECK(ctx.egrpc_status_is_local());
+        CHECK(per_call_runs->load() == 0);
+      }
+    }
+
+    SUBCASE("slow succeeding channel plugin skips per-call plugin when deadline expires") {
+      auto per_call_runs = std::make_shared<std::atomic<int>>(0);
+      auto slow_ok = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
           nullptr, std::multimap<std::string, std::string>{{"x-k", "v"}}, grpc::Status::OK,
           std::chrono::milliseconds(40)));
+      auto second_plugin = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+          nullptr, std::multimap<std::string, std::string>{{"x-k2", "v2"}}, grpc::Status::OK,
+          std::chrono::milliseconds(0), per_call_runs));
       auto ch = grpc::CreateChannel("127.0.0.1:1",
-                                    grpc::CompositeChannelCredentials(DefaultSsl(), plugin));
+                                    grpc::CompositeChannelCredentials(DefaultSsl(), slow_ok));
       grpc::ClientContext ctx;
+      ctx.set_credentials(second_plugin);
       ctx.set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
       std::string resp;
       const grpc::Status s =
           grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
       CHECK(s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
       CHECK(ctx.egrpc_status_is_local());
+      CHECK(per_call_runs->load() == 0);
     }
   }
 
@@ -348,10 +394,50 @@ TEST_SUITE("credentials_compat") {
           grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
       CHECK(s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
     }
+
+    SUBCASE(
+        "extreme custom clock near int64 max/min with coarse seconds deadline has no overflow") {
+      struct NearMaxClock {
+        using duration = std::chrono::nanoseconds;
+        using time_point = std::chrono::time_point<NearMaxClock>;
+        static time_point now() {
+          return time_point(duration::max() - std::chrono::milliseconds(500));
+        }
+      };
+      // 9,223,372,037 s > INT64_MAX ns (~9,223,372,036.854 s), ~645 ms ahead of
+      // NearMaxClock::now().
+      using CoarseMaxTp = std::chrono::time_point<NearMaxClock, std::chrono::seconds>;
+      const auto steady_before = std::chrono::steady_clock::now();
+      const auto converted =
+          grpc::internal::ToSteadyDeadline(CoarseMaxTp(std::chrono::seconds(9223372037LL)));
+      CHECK(converted > steady_before + std::chrono::milliseconds(400));
+      CHECK(converted < steady_before + std::chrono::seconds(2));
+
+      struct NearMinClock {
+        using duration = std::chrono::nanoseconds;
+        using time_point = std::chrono::time_point<NearMinClock>;
+        static time_point now() {
+          return time_point(duration::min() + std::chrono::milliseconds(500));
+        }
+      };
+      using CoarseMinTp = std::chrono::time_point<NearMinClock, std::chrono::seconds>;
+      const auto converted_min =
+          grpc::internal::ToSteadyDeadline(CoarseMinTp(std::chrono::seconds(-9223372035LL)));
+      CHECK(converted_min > steady_before + std::chrono::milliseconds(500));
+      CHECK(converted_min < steady_before + std::chrono::seconds(3));
+
+      // Near steady_clock::time_point::max() must saturate cleanly to max() without UB.
+      grpc::ClientContext far_ctx;
+      far_ctx.set_deadline(std::chrono::steady_clock::time_point::max() -
+                           std::chrono::microseconds(1));
+      CHECK(far_ctx.deadline() == std::chrono::system_clock::time_point::max());
+    }
   }
 
-  TEST_CASE("GRPC_ARG_MAX_CONCURRENT_STREAMS honored and compatibility headers compile") {
+  TEST_CASE(
+      "Server-only GRPC_ARG_MAX_CONCURRENT_STREAMS ignored on client; compat headers compile") {
     grpc::ChannelArguments args;
+    // Upstream chttp2 ignores GRPC_ARG_MAX_CONCURRENT_STREAMS on clients.
     args.SetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS, 64);
 
     // Real-world compatibility types: ResourceQuota, grpc::string, grpc/compression.h.
@@ -364,16 +450,7 @@ TEST_SUITE("credentials_compat") {
 
     egrpc::internal::ShimChannelSetup setup;
     CHECK(egrpc::internal::BuildShimChannelSetup("127.0.0.1:443", DefaultSsl(), args, &setup).ok());
-    CHECK(setup.options.http2.max_concurrent_streams == 64u);
-
-    // Non-positive values keep the default (8).
-    grpc::ChannelArguments zero_args;
-    zero_args.SetInt(GRPC_ARG_MAX_CONCURRENT_STREAMS, 0);
-    egrpc::internal::ShimChannelSetup zero_setup;
-    CHECK(egrpc::internal::BuildShimChannelSetup("127.0.0.1:443", DefaultSsl(), zero_args,
-                                                 &zero_setup)
-              .ok());
-    CHECK(zero_setup.options.http2.max_concurrent_streams == 8u);
+    CHECK(setup.options.http2.max_concurrent_streams == 8u);
   }
 
   TEST_CASE("ChannelConfig validates inline mTLS PEM, authority, SSL override, call_credentials") {
@@ -409,18 +486,22 @@ TEST_SUITE("credentials_compat") {
     c.ssl_target_name_override = "[localhost]";
     CHECK_FALSE(c.Validate(&err));
 
-    // AuthContext iterator sanity check.
+    // AuthContext iterator + empty default-constructed string_ref (UBSan check).
     grpc::internal::SimpleAuthContext auth;
+    auth.AddProperty("empty_prop", grpc::string_ref());
     auth.AddProperty("custom", "value");
     CHECK(auth.SetPeerIdentityPropertyName("custom"));
     CHECK(auth.IsPeerAuthenticated());
     CHECK(auth.GetPeerIdentityPropertyName() == "custom");
     REQUIRE(auth.GetPeerIdentity().size() == 1u);
     CHECK(auth.GetPeerIdentity()[0] == "value");
+    auto empty_vals = auth.FindPropertyValues("empty_prop");
+    REQUIRE(empty_vals.size() == 1u);
+    CHECK(empty_vals[0].empty());
     int count = 0;
     for (auto it = auth.begin(); it != auth.end(); ++it) {
       ++count;
     }
-    CHECK(count == 2);
+    CHECK(count == 3);
   }
 }

@@ -148,12 +148,17 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Install rules (libraries, headers, CMake package config, pkg-config).
+# Export shared and static libraries separately so Yocto/Linux SDKs shipping
+# only -dev (shared library, no -staticdev archive) can still find_package(egrpc).
 # ---------------------------------------------------------------------------
-install(TARGETS egrpc_static egrpc_shared
-  EXPORT egrpcTargets
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+install(TARGETS egrpc_shared
+  EXPORT egrpcSharedTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(TARGETS egrpc_static
+  EXPORT egrpcStaticTargets
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
 install(DIRECTORY include/grpc include/grpcpp include/egrpc
@@ -161,8 +166,13 @@ install(DIRECTORY include/grpc include/grpcpp include/egrpc
 )
 
 set(_egrpc_cmake_dir "${CMAKE_INSTALL_LIBDIR}/cmake/egrpc")
-install(EXPORT egrpcTargets
-  FILE egrpcTargets.cmake
+install(EXPORT egrpcSharedTargets
+  FILE egrpcSharedTargets.cmake
+  NAMESPACE egrpc::
+  DESTINATION "${_egrpc_cmake_dir}"
+)
+install(EXPORT egrpcStaticTargets
+  FILE egrpcStaticTargets.cmake
   NAMESPACE egrpc::
   DESTINATION "${_egrpc_cmake_dir}"
 )
@@ -174,7 +184,7 @@ configure_package_config_file(
 write_basic_package_version_file(
   ${CMAKE_CURRENT_BINARY_DIR}/egrpcConfigVersion.cmake
   VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMajorVersion
+  COMPATIBILITY SameMinorVersion
 )
 install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/egrpcConfig.cmake
@@ -184,13 +194,8 @@ install(FILES
 )
 
 if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
-  set(EGRPC_PC_PREFIX "${CMAKE_INSTALL_PREFIX}")
   set(EGRPC_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
 else()
-  file(RELATIVE_PATH _egrpc_pc_rel_prefix
-    "/prefix/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/prefix")
-  string(REGEX REPLACE "/$" "" _egrpc_pc_rel_prefix "${_egrpc_pc_rel_prefix}")
-  set(EGRPC_PC_PREFIX "\${pcfiledir}/${_egrpc_pc_rel_prefix}")
   set(EGRPC_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
 endif()
 if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")

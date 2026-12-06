@@ -38,8 +38,21 @@ class CallCredentials {
 };
 
 // User-defined per-call metadata credentials plugin, matching upstream
-// grpc::MetadataCredentialsPlugin. GetMetadata() may be called concurrently
-// from multiple caller threads (never from the EventThread).
+// grpc::MetadataCredentialsPlugin.
+//
+// Scope & threading contract in egrpc v0.1:
+//   - GetMetadata() runs synchronously on the caller thread *before* the call
+//     is submitted to the EventThread (and therefore before TLS handshake and
+//     before the per-call :authority check).
+//   - `channel_auth_context` is a synthetic context reporting
+//     transport_security_type="ssl" with IsPeerAuthenticated() == false and no
+//     peer certificate identity; plugins that inspect the verified peer or
+//     require post-handshake invocation are outside v0.1 scope.
+//   - Because GetMetadata() runs synchronously on the caller thread, egrpc
+//     cannot interrupt a hung plugin on TryCancel() or deadline expiry; keep
+//     plugins bounded or non-blocking.
+//   - GetMetadata() may be called concurrently from multiple caller threads
+//     sharing one channel and must be thread-safe.
 class MetadataCredentialsPlugin {
  public:
   virtual ~MetadataCredentialsPlugin() = default;

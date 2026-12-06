@@ -686,3 +686,38 @@ def test_channel_config_inline_mtls_and_call_credentials(shim_tls_bin, mtls_cert
         assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
         unary_md = srv.received_metadata[0][1]
         assert ("authorization", "Bearer device-token-123") in unary_md
+
+
+def test_channel_config_authority_and_ssl_override(shim_tls_bin, dns_name_certs):
+    """egrpc::ChannelConfig ssl_target_name_override and default_authority
+    match CreateCustomChannel precedence end-to-end."""
+    c = dns_name_certs
+    with RouteGuideTestServer(c.cert, c.key) as srv:
+        target = "127.0.0.1:{}".format(srv.port)
+        # Override alone verifies foo.test.example and becomes default :authority.
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert,
+            "--use-channel-config", "1",
+            "--ssl-target-name-override", "foo.test.example",
+        )
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+        # default_authority alone also becomes TLS name.
+        code, _, out, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert,
+            "--use-channel-config", "1",
+            "--default-authority", "foo.test.example:{}".format(srv.port),
+        )
+        assert code == _OK, msg
+        assert "FEATURE name=egrpc-test-feature" in out.splitlines(), msg
+
+        # Uncovered default_authority with port fails call-host check UNAUTHENTICATED.
+        code, message, _, msg = _run_shim(
+            shim_tls_bin, target, "--ca", c.cert,
+            "--use-channel-config", "1",
+            "--ssl-target-name-override", "foo.test.example",
+            "--default-authority", "alias.test.example:{}".format(srv.port),
+        )
+        assert code == _UNAUTHENTICATED, msg
+        assert 'call host "alias.test.example" does not match SSL server name' in message, msg

@@ -17,7 +17,8 @@ bool IsLegalPluginKeyChar(char c) {
 }
 
 bool IsBinKey(const std::string& key) {
-  return key.size() >= 4 && key.compare(key.size() - 4, 4, "-bin") == 0;
+  // Upstream requires a non-empty prefix before "-bin" (validate_metadata.h).
+  return key.size() > 4 && key.compare(key.size() - 4, 4, "-bin") == 0;
 }
 
 bool IsConnectionOrReservedKey(const std::string& key) {

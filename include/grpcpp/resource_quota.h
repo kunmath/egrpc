@@ -13,39 +13,16 @@ namespace grpc {
 
 class ResourceQuota final {
  public:
-  explicit ResourceQuota(const std::string& name) : name_(name) {}
+  explicit ResourceQuota(const std::string& /*name*/) {}
   ResourceQuota() = default;
   ~ResourceQuota() = default;
 
   ResourceQuota(const ResourceQuota&) = delete;
   ResourceQuota& operator=(const ResourceQuota&) = delete;
 
-  ResourceQuota& Resize(size_t new_size) {
-    max_size_ = new_size;
-    return *this;
-  }
-
-  ResourceQuota& SetMaxThreads(int new_max_threads) {
-    max_threads_ = new_max_threads;
-    return *this;
-  }
-
-  ResourceQuota& SetMaxOutstandingStreams(int new_max_outstanding_streams) {
-    max_outstanding_streams_ = new_max_outstanding_streams;
-    return *this;
-  }
-
-  // --- egrpc shim internal --------------------------------------------------
-  const std::string& egrpc_name() const { return name_; }
-  size_t egrpc_max_size() const { return max_size_; }
-  int egrpc_max_threads() const { return max_threads_; }
-  int egrpc_max_outstanding_streams() const { return max_outstanding_streams_; }
-
- private:
-  std::string name_;
-  size_t max_size_ = 0;
-  int max_threads_ = 0;
-  int max_outstanding_streams_ = 0;
+  ResourceQuota& Resize(size_t /*new_size*/) { return *this; }
+  ResourceQuota& SetMaxThreads(int /*new_max_threads*/) { return *this; }
+  ResourceQuota& SetMaxOutstandingStreams(int /*new_max_outstanding_streams*/) { return *this; }
 };
 
 }  // namespace grpc

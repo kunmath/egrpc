@@ -139,8 +139,24 @@ void MakeServiceUrlAndMethod(const std::string& authority, const char* full_meth
   *service_url = "https://" + host_and_port + service;
 }
 
+// Checks whether the call has already been cancelled or passed its deadline.
+// Used around synchronous CallCredentials callbacks so a slow or failing
+// plugin never masks cancellation or deadline expiry.
+Status CheckCancelOrDeadline(const ClientContext& context,
+                             const std::optional<std::chrono::steady_clock::time_point>& deadline) {
+  if (internal::ClientContextAccess::IsCancelRequested(&context)) {
+    return Status(StatusCode::CANCELLED, "Cancelled");
+  }
+  if (deadline.has_value() && *deadline <= std::chrono::steady_clock::now()) {
+    return Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded");
+  }
+  return Status();
+}
+
 Status ApplyCallCredentials(const std::shared_ptr<CallCredentials>& channel_creds,
                             const std::shared_ptr<CallCredentials>& call_creds,
+                            const ClientContext& context,
+                            const std::optional<std::chrono::steady_clock::time_point>& deadline,
                             const std::string& authority, const char* full_method_name,
                             egrpc::internal::Http2Session::HeaderList* metadata) {
   if (!channel_creds && !call_creds) return Status();
@@ -152,11 +168,15 @@ Status ApplyCallCredentials(const std::shared_ptr<CallCredentials>& channel_cred
   if (channel_creds) {
     Status s = channel_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
                                                    auth_ctx, &cred_md);
+    Status abort_s = CheckCancelOrDeadline(context, deadline);
+    if (!abort_s.ok()) return abort_s;
     if (!s.ok()) return s;
   }
   if (call_creds) {
     Status s = call_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
                                                 auth_ctx, &cred_md);
+    Status abort_s = CheckCancelOrDeadline(context, deadline);
+    if (!abort_s.ok()) return abort_s;
     if (!s.ok()) return s;
   }
   metadata->reserve(metadata->size() + cred_md.size());
@@ -475,12 +495,9 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
   const std::string& effective_authority =
       !context->authority_.empty() ? context->authority_ : impl_->default_authority();
   if (call_creds_ || context->creds_) {
-    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, effective_authority,
-                                              method.name(), &metadata);
+    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, *context, deadline,
+                                              effective_authority, method.name(), &metadata);
     if (!cred_status.ok()) return cred_status;
-    if (!ComputeDeadline(context->steady_deadline_, context->deadline_, &deadline)) {
-      return Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded");
-    }
   }
 
   const uint64_t call_id = impl_->AllocateCallId();
@@ -533,14 +550,10 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
   const std::string& effective_authority =
       !context->authority_.empty() ? context->authority_ : impl_->default_authority();
   if (call_creds_ || context->creds_) {
-    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, effective_authority,
-                                              method.name(), &metadata);
+    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, *context, deadline,
+                                              effective_authority, method.name(), &metadata);
     if (!cred_status.ok()) {
       return std::make_unique<internal::ClientStreamRawImpl>(context, std::move(cred_status));
-    }
-    if (!ComputeDeadline(context->steady_deadline_, context->deadline_, &deadline)) {
-      return std::make_unique<internal::ClientStreamRawImpl>(
-          context, Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded"));
     }
   }
 

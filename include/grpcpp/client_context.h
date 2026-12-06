@@ -46,31 +46,29 @@ class ClientContext {
 
   template <typename Clock, typename Duration>
   void set_deadline(const std::chrono::time_point<Clock, Duration>& deadline) {
-    const auto steady_tp = internal::ToSteadyDeadline(deadline);
+    using SteadyTp = std::chrono::steady_clock::time_point;
+    using SysTp = std::chrono::system_clock::time_point;
+    using SysDur = std::chrono::system_clock::duration;
+    const SteadyTp steady_tp = internal::ToSteadyDeadline(deadline);
     steady_deadline_ = steady_tp;
-    if (steady_tp == std::chrono::steady_clock::time_point::max()) {
-      deadline_ = std::chrono::system_clock::time_point::max();
+    if (steady_tp == SteadyTp::max()) {
+      deadline_ = SysTp::max();
       return;
     }
-    const auto steady_now = std::chrono::steady_clock::now();
-    const auto sys_now = std::chrono::system_clock::now();
-    const double remaining_s = std::chrono::duration<double>(steady_tp - steady_now).count();
-    if (remaining_s <= 0.0) {
+    const SteadyTp steady_now = std::chrono::steady_clock::now();
+    const SysTp sys_now = std::chrono::system_clock::now();
+    if (steady_tp <= steady_now) {
       deadline_ = sys_now;
       return;
     }
-    const double max_rem_s = std::chrono::duration<double>(
-                                 std::chrono::system_clock::time_point::max().time_since_epoch())
-                                 .count() -
-                             std::chrono::duration<double>(sys_now.time_since_epoch()).count();
-    if (remaining_s >= max_rem_s) {
-      deadline_ = std::chrono::system_clock::time_point::max();
-    } else if (remaining_s < 1e6) {
-      deadline_ = sys_now + std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                                steady_tp - steady_now);
+    const SysDur rem_sys = std::chrono::duration_cast<SysDur>(steady_tp - steady_now);
+    // Pure integer overflow check (safe even when sys_now is pre-1970):
+    // if sys_now >= epoch, guard against exceeding SysTp::max(); if sys_now < 0,
+    // any non-negative SysDur added to sys_now stays <= SysTp::max().
+    if (sys_now.time_since_epoch() >= SysDur::zero() && rem_sys >= SysTp::max() - sys_now) {
+      deadline_ = SysTp::max();
     } else {
-      deadline_ = sys_now + std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                                std::chrono::duration<double>(remaining_s));
+      deadline_ = sys_now + rem_sys;
     }
   }
 
@@ -239,6 +237,9 @@ class ClientContextAccess {
   // cancellation. Returns true if TryCancel() was already requested.
   static bool BindCancel(ClientContext* context, std::function<void()> fn) {
     return context != nullptr && context->BindCancel(std::move(fn));
+  }
+  static bool IsCancelRequested(const ClientContext* context) {
+    return context != nullptr && context->IsCancelRequested();
   }
 };
 

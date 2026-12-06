@@ -47,8 +47,12 @@ both in one image or SDK, and do not make one recipe `DEPENDS` on both
 `egrpc` and `grpc` (their recipe-sysroot files would overlap).
 
 `egrpc_git.bb` itself depends only on `nghttp2` and `openssl` (no protobuf
-dependency until `examples` is enabled); application recipes link `egrpc::egrpc`
-(via CMake `find_package(egrpc CONFIG REQUIRED)`) or `pkg-config egrpc` plus
+build dependency until `examples` is enabled). `libegrpc-dev` declares
+`RDEPENDS:${PN}-dev += "protobuf-dev"` so SDKs have `<google/protobuf/message_lite.h>`,
+and `egrpcStaticTargets*.cmake` is packaged alongside `libegrpc.a` in
+`libegrpc-staticdev` so default SDKs without `staticdev-pkgs` can still run
+`find_package(egrpc CONFIG REQUIRED)` for shared `egrpc::egrpc` consumers.
+Application recipes link `egrpc::egrpc` (CMake) or `pkg-config egrpc` plus
 either `protobuf-lite` or full `protobuf` according to their `.proto` files.
 
 ## Generating stubs in application recipes

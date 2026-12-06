@@ -97,7 +97,8 @@ class SimpleAuthContext final : public AuthContext {
   AuthPropertyIterator end() const override { return AuthPropertyIterator(properties_.end()); }
 
   void AddProperty(const std::string& key, const string_ref& value) override {
-    properties_.emplace_back(key, std::string(value.data(), value.size()));
+    properties_.emplace_back(
+        key, value.empty() ? std::string() : std::string(value.data(), value.size()));
   }
 
   bool SetPeerIdentityPropertyName(const std::string& name) override {

@@ -2,22 +2,7 @@
 
 include(CMakeFindDependencyMacro)
 
-set(_egrpc_saved_module_path "${CMAKE_MODULE_PATH}")
-list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
-
-find_dependency(OpenSSL)
-find_dependency(Nghttp2)
-
-set(_egrpc_saved_threads_prefer "${THREADS_PREFER_PTHREAD_FLAG}")
-set(THREADS_PREFER_PTHREAD_FLAG ON)
-find_dependency(Threads)
-set(THREADS_PREFER_PTHREAD_FLAG "${_egrpc_saved_threads_prefer}")
-
-set(CMAKE_MODULE_PATH "${_egrpc_saved_module_path}")
-unset(_egrpc_saved_module_path)
-unset(_egrpc_saved_threads_prefer)
-
-include("${CMAKE_CURRENT_LIST_DIR}/egrpcTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/egrpcSharedTargets.cmake")
 
 # Convenience default target (CMake 3.16 compatible — avoids ALIAS to IMPORTED).
 if(NOT TARGET egrpc::egrpc)
@@ -25,6 +10,61 @@ if(NOT TARGET egrpc::egrpc)
   set_target_properties(egrpc::egrpc PROPERTIES
     INTERFACE_LINK_LIBRARIES "egrpc::egrpc_shared"
   )
+endif()
+
+# Load static target (and its private transport deps) only when installed.
+# In Yocto/Linux SDKs shipping only -dev (without -staticdev), libegrpc.a and
+# egrpcStaticTargets.cmake are absent and shared-only consumers should not need
+# libegrpc.a, openssl-dev, or nghttp2-dev.
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/egrpcStaticTargets.cmake")
+  find_dependency(OpenSSL)
+
+  set(_egrpc_saved_module_path "${CMAKE_MODULE_PATH}")
+  list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+  if(egrpc_FIND_REQUIRED)
+    find_package(Nghttp2 REQUIRED)
+  elseif(egrpc_FIND_QUIETLY)
+    find_package(Nghttp2 QUIET)
+  else()
+    find_package(Nghttp2)
+  endif()
+  set(CMAKE_MODULE_PATH "${_egrpc_saved_module_path}")
+  unset(_egrpc_saved_module_path)
+  if(NOT Nghttp2_FOUND)
+    set(egrpc_NOT_FOUND_MESSAGE
+      "egrpc static target could not be found because dependency Nghttp2 could not be found.")
+    set(egrpc_FOUND FALSE)
+    return()
+  endif()
+
+  set(_egrpc_had_threads_prefer FALSE)
+  if(DEFINED THREADS_PREFER_PTHREAD_FLAG)
+    set(_egrpc_had_threads_prefer TRUE)
+    set(_egrpc_saved_threads_prefer "${THREADS_PREFER_PTHREAD_FLAG}")
+  endif()
+  set(THREADS_PREFER_PTHREAD_FLAG ON)
+  if(egrpc_FIND_REQUIRED)
+    find_package(Threads REQUIRED)
+  elseif(egrpc_FIND_QUIETLY)
+    find_package(Threads QUIET)
+  else()
+    find_package(Threads)
+  endif()
+  if(_egrpc_had_threads_prefer)
+    set(THREADS_PREFER_PTHREAD_FLAG "${_egrpc_saved_threads_prefer}")
+    unset(_egrpc_saved_threads_prefer)
+  else()
+    unset(THREADS_PREFER_PTHREAD_FLAG)
+  endif()
+  unset(_egrpc_had_threads_prefer)
+  if(NOT Threads_FOUND)
+    set(egrpc_NOT_FOUND_MESSAGE
+      "egrpc static target could not be found because dependency Threads could not be found.")
+    set(egrpc_FOUND FALSE)
+    return()
+  endif()
+
+  include("${CMAKE_CURRENT_LIST_DIR}/egrpcStaticTargets.cmake")
 endif()
 
 check_required_components(egrpc)

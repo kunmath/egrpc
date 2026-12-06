@@ -104,8 +104,9 @@ Requirements: a C++17 compiler, nghttp2, OpenSSL, and whichever protobuf runtime
 (`grpc/grpc.h`, `grpc/compression.h`, and
 `grpc/impl/{connectivity_state,channel_arg_names,compression_types}.h`) and
 `egrpc/` headers, a CMake package config (`egrpcConfig.cmake` exposing
-`egrpc::egrpc`, `egrpc::egrpc_shared`, and `egrpc::egrpc_static`), and a
-relocatable `egrpc.pc`.
+`egrpc::egrpc`, `egrpc::egrpc_shared`, and `egrpc::egrpc_static`, split so
+shared-only SDKs without `libegrpc.a` still import `egrpc::egrpc`), and
+`egrpc.pc`.
 
 ### CMake (`find_package`, recommended)
 
@@ -138,10 +139,19 @@ work with the exact same `target_link_libraries` line.
 ### pkg-config / Makefiles
 
 Without CMake: `g++ -std=c++17 ... $(pkg-config --cflags --libs egrpc protobuf-lite)`.
-For static linking against `libegrpc.a`, use `pkg-config --static` so the
-private `libnghttp2 openssl` and `-pthread` requirements are added. Because
-`egrpc.pc` uses `${pcfiledir}` for its prefix, it remains valid when installed
-into a custom prefix or relocated inside a Yocto SDK.
+To link `libegrpc.a` statically when both `libegrpc.so` and `libegrpc.a` are
+installed in the same directory, pass the archive path explicitly alongside the
+private dependencies from `pkg-config --static`:
+
+```sh
+g++ -std=c++17 main.cc ... $(pkg-config --cflags egrpc protobuf-lite) \
+  /path/to/libegrpc.a $(pkg-config --libs libnghttp2 openssl protobuf-lite) -pthread
+```
+
+`egrpc.pc` records the configured `CMAKE_INSTALL_PREFIX` so it works cleanly
+with `PKG_CONFIG_SYSROOT_DIR` under both Yocto's freedesktop `pkg-config` and
+`pkgconf` (pass `-DCMAKE_INSTALL_PREFIX=...` at configure time, or stage with
+`DESTDIR`).
 
 Remove `grpc++`, `grpc`, `gpr`, Abseil, c-ares and re2 from your link line;
 egrpc does not need them. (On scarthgap, protobuf-lite 4.25.8 itself pulls in
@@ -290,19 +300,26 @@ an `INVALID_ARGUMENT` lame channel.
 
 ### Call credentials (`CompositeChannelCredentials`, bearer tokens, plugins)
 
-Per-channel and per-call metadata authentication work as upstream:
+Per-channel and per-call metadata authentication are supported for plugins that
+do not depend on post-handshake peer identity:
 
 - `grpc::AccessTokenCredentials(token)` attaches `authorization: Bearer <token>`.
 - `grpc::MetadataCredentialsPlugin` + `grpc::MetadataCredentialsFromPlugin(plugin)`
   runs your plugin's `GetMetadata(service_url, method_name, auth_context, &md)`
   for each RPC (ideal for rotating device JWTs). `service_url` matches upstream:
   `"https://<authority without :443>/<package.Service>"`, and `method_name` is
-  `"<Method>"`. Plugin failures and illegal metadata keys/values fail the RPC
-  locally with `UNAVAILABLE`, matching upstream.
+  `"<Method>"` (note: egrpc builds the default authority from the parsed
+  integer port, so a non-canonical target like `host:00443` normalizes to
+  `host:443` and strips `:443`). Plugin failures and illegal metadata keys/values
+  (including uppercase keys, bare `"-bin"`, and HTTP/2 reserved keys such as `te`
+  or `content-type` — stricter than upstream) fail the RPC locally with
+  `UNAVAILABLE`.
 - `grpc::CompositeCallCredentials(c1, c2)` composes two `CallCredentials`.
 - `grpc::CompositeChannelCredentials(channel_creds, call_creds)` binds call
   credentials to a secure channel (returns `nullptr` if `channel_creds` is
-  insecure or either argument is null, so tokens are never sent in plaintext).
+  insecure or either argument is null, matching upstream so tokens are never
+  sent in plaintext; passing `nullptr` to `CreateChannel` yields an
+  `INVALID_ARGUMENT` lame channel).
 - `grpc::ClientContext::set_credentials(call_creds)` attaches per-call
   credentials (composed with any channel-level call credentials).
 
@@ -313,12 +330,23 @@ auto channel = grpc::CreateChannel("api.example.com:443",
                                    grpc::CompositeChannelCredentials(ssl, auth));
 ```
 
-**Threading note:** Call credentials execute on the **caller thread** before
-enqueuing the RPC onto the channel's EventThread (so blocking token refreshes
-never stall the EventThread). Because they run prior to transport submission,
-the `grpc::AuthContext` passed to `MetadataCredentialsPlugin::GetMetadata`
-reports `transport_security_type = "ssl"` with no post-handshake peer identity.
-Plugins must be thread-safe if the channel is shared across caller threads.
+**Scope & threading contract (narrower than upstream):** Call credentials
+execute **synchronously on the caller thread** before enqueuing the RPC onto
+the channel's EventThread — and therefore before the TLS handshake and before
+the per-call `:authority` check. As a consequence:
+
+- The `grpc::AuthContext` passed to `MetadataCredentialsPlugin::GetMetadata` is
+  a synthetic context reporting `transport_security_type = "ssl"` with
+  `IsPeerAuthenticated() == false` and no peer certificate identity. Plugins
+  that inspect the verified peer certificate or require post-handshake
+  invocation are outside v0.1 scope.
+- Because the plugin runs synchronously on the caller thread, egrpc **cannot
+  interrupt a hung plugin** when `TryCancel()` or the RPC deadline fires
+  (including during `resilient_stream::stop()`). Once the plugin returns, egrpc
+  checks cancellation and deadline expiry before running any further credentials
+  or surfacing a plugin error, so a slow plugin failure does not mask
+  `CANCELLED` / `DEADLINE_EXCEEDED`. Keep plugins bounded or non-blocking, and
+  thread-safe if the channel is shared across caller threads.
 
 ### Other `ClientContext` members and remaining API gaps
 
@@ -338,9 +366,14 @@ Plugins must be thread-safe if the channel is shared across caller threads.
   `opentelemetry-cpp` compile unchanged.
 - Not provided, so code using them does not compile: GCP/cloud-specific
   credential factories (`GoogleDefaultCredentials`, `AltsCredentials`,
-  `ExternalAccountCredentials`, `StsCredentials`), `ClientContext::auth_context()`,
-  and `ChannelArguments::SetPointer`, `SetSocketMutator`,
+  `ExternalAccountCredentials`, `StsCredentials`),
+  `grpc::experimental::MetadataCredentialsFromPlugin(plugin, min_security_level)`,
+  `ClientContext::auth_context()`, `<grpc/status.h>`, C-core `grpc_init()` /
+  `grpc_shutdown()`, and `ChannelArguments::SetPointer`, `SetSocketMutator`,
   `SetGrpclbFallbackTimeout`, `SetChannelArgs`.
+- **ABI note:** egrpc is pre-1.0 (`0.1.0`); rebuilding existing egrpc
+  consumers is required across pre-1.0 layout updates (such as the
+  `ClientContext` deadline/credentials additions).
 
 ### Connectivity state
 
@@ -443,7 +476,6 @@ other key is accepted and silently ignored:
 
 | Key | Maps to | Notes |
 |---|---|---|
-| `GRPC_ARG_MAX_CONCURRENT_STREAMS` | `max_concurrent_streams` | values `> 0`; egrpc defaults to **8** (raise this if your ported client runs >8 concurrent RPCs on one channel) |
 | `GRPC_ARG_KEEPALIVE_TIME_MS` | `keepalive_time` | values `> 0` |
 | `GRPC_ARG_KEEPALIVE_TIMEOUT_MS` | `keepalive_timeout` | values `> 0` |
 | `GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS` | `keepalive_permit_without_calls` | `0` / non-zero |
@@ -460,11 +492,15 @@ other key is accepted and silently ignored:
 The key macros come from `<grpc/impl/channel_arg_names.h>`, a copy of
 upstream's full list (and `GRPC_COMPRESSION_*` / `grpc_compression_algorithm`
 from `<grpc/impl/compression_types.h>`), so code naming any upstream key
-compiles. Load-balancing, service-config, proxy, compression, retry, resource-quota and
-other upstream keys have no effect; the upstream setters
+compiles. Load-balancing, service-config, proxy, compression, retry, resource-quota,
+server-only `GRPC_ARG_MAX_CONCURRENT_STREAMS` (ignored on clients, as upstream),
+and other upstream keys have no effect; the upstream setters
 `SetLoadBalancingPolicyName()`, `SetServiceConfigJSON()`,
 `SetCompressionAlgorithm()`, and `SetResourceQuota()` are accepted and ignored
-(egrpc is always `pick_first`, without service config or compression).
+(egrpc is always `pick_first`, without service config or compression). Note that
+egrpc defaults to **8** concurrent outgoing streams per channel (design §4.2);
+excess calls queue until a slot frees. To raise the limit, use
+`egrpc::ChannelConfig::max_concurrent_streams` with `egrpc::CreateChannel`.
 
 ### `ClientReader::Finish()` without draining
 

@@ -21,14 +21,6 @@ bool Fail(std::string* error, const char* message) {
   return false;
 }
 
-bool HasControlChar(const std::string& s) {
-  for (const char c : s) {
-    const auto u = static_cast<unsigned char>(c);
-    if (u < 0x20 || u == 0x7f) return true;
-  }
-  return false;
-}
-
 }  // namespace
 
 ChannelConfig ChannelConfig::CellularProfile() {
@@ -57,10 +49,10 @@ bool ChannelConfig::Validate(std::string* error) const {
   if (client_cert_pem.empty() != client_key_pem.empty()) {
     return Fail(error, "client_cert_pem and client_key_pem must be set together");
   }
-  if (HasControlChar(default_authority)) {
+  if (internal::HasAsciiControlChar(default_authority)) {
     return Fail(error, "default_authority must not contain ASCII control characters");
   }
-  if (HasControlChar(ssl_target_name_override)) {
+  if (internal::HasAsciiControlChar(ssl_target_name_override)) {
     return Fail(error, "ssl_target_name_override must not contain ASCII control characters");
   }
   if (!ssl_target_name_override.empty() && ssl_target_name_override[0] == '[' &&
@@ -178,25 +170,8 @@ std::shared_ptr<grpc::Channel> CreateChannel(const std::string& target,
   tls.insecure_skip_verify_for_testing_only = config.insecure_skip_verify_for_testing_only;
 
   internal::ChannelOptions options = internal::ChannelOptionsFromConfig(config);
-
-  // Mirror CreateCustomChannel's authority & TLS-name override semantics:
-  // ssl_target_name_override wins for TLS SNI/verification and also becomes the
-  // default :authority when default_authority is unset.
-  const std::string override_host = internal::AuthorityHost(config.ssl_target_name_override);
-  const bool has_override = !override_host.empty();
-  if (has_override) {
-    tls.server_name_override = override_host;
-    options.ssl_override_target_name = internal::AuthorityHost(
-        !config.default_authority.empty() ? config.default_authority
-                                          : config.ssl_target_name_override);
-  } else if (!config.default_authority.empty()) {
-    tls.server_name_override = internal::AuthorityHost(config.default_authority);
-  }
-  if (!config.default_authority.empty()) {
-    options.default_authority = config.default_authority;
-  } else if (has_override) {
-    options.default_authority = config.ssl_target_name_override;
-  }
+  internal::ApplyAuthorityAndSslOverride(config.default_authority, config.ssl_target_name_override,
+                                         &tls, &options);
 
   return grpc::Channel::FromImpl(
       std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)),

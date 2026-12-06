@@ -28,20 +28,9 @@ struct ChannelConfig {
   // neither is set, the system default trust store is used.
   std::string ca_bundle_path;
   std::string ca_bundle_pem;
-  // Optional mTLS client identity: either PEM file paths (both or neither) or
-  // inline PEM buffers (both or neither), not both forms at once.
+  // Optional mTLS client identity (PEM file paths; both or neither).
   std::string client_cert_path;
   std::string client_key_path;
-  std::string client_cert_pem;
-  std::string client_key_pem;
-  // Optional overrides matching GRPC_ARG_DEFAULT_AUTHORITY and
-  // GRPC_SSL_TARGET_NAME_OVERRIDE_ARG. Must not contain ASCII control
-  // characters.
-  std::string default_authority;
-  std::string ssl_target_name_override;
-  // Optional channel-level call credentials (e.g. AccessTokenCredentials or
-  // MetadataCredentialsFromPlugin), applied to every RPC on the channel.
-  std::shared_ptr<grpc::CallCredentials> call_credentials;
   // TEST RIGS ONLY: skips certificate chain and hostname verification.
   bool insecure_skip_verify_for_testing_only = false;
 
@@ -88,6 +77,20 @@ struct ChannelConfig {
   // Prepended to the built-in user-agent. Must not contain ASCII control
   // characters (0x00-0x1f, 0x7f).
   std::string user_agent_prefix;
+
+  // --- Extended TLS / authority / auth (appended to preserve aggregate order) --
+  // Optional in-memory mTLS client identity (PEM buffers; both or neither, and
+  // cannot be mixed with client_cert_path / client_key_path).
+  std::string client_cert_pem;
+  std::string client_key_pem;
+  // Optional overrides matching GRPC_ARG_DEFAULT_AUTHORITY and
+  // GRPC_SSL_TARGET_NAME_OVERRIDE_ARG. Must not contain ASCII control
+  // characters.
+  std::string default_authority;
+  std::string ssl_target_name_override;
+  // Optional channel-level call credentials (e.g. AccessTokenCredentials or
+  // MetadataCredentialsFromPlugin), applied to every RPC on the channel.
+  std::shared_ptr<grpc::CallCredentials> call_credentials;
 
   // Named profile for cellular links (§5.2): keepalive_time = 60 s,
   // keepalive_timeout = 20 s, keepalive_permit_without_calls = true,

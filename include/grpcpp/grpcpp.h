@@ -3,6 +3,7 @@
 // .grpc.pb.h files include their own dependencies directly.
 #pragma once
 
+#include <grpc/grpc.h>
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
 #include <grpcpp/completion_queue.h>
@@ -20,7 +21,8 @@
 
 namespace grpc {
 
-// Declared in <grpcpp/support/config.h> as well:
-// std::string Version();
+// Upstream: the gRPC library version. egrpc reports the upstream grpc++
+// version it mirrors plus its own: "1.85.4-egrpc-0.1.0".
+std::string Version();
 
 }  // namespace grpc
