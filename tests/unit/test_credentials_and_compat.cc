@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -559,6 +560,50 @@ TEST_SUITE("credentials_compat") {
       const auto femto_steady = grpc::internal::ToSteadyDeadline(femto_dl);
       CHECK(femto_steady > steady_before + std::chrono::seconds(9995));
       CHECK(femto_steady < steady_before + std::chrono::seconds(10005));
+
+      // Exotic ratio<1, 1000000001> where an unchecked integral duration_cast
+      // to nanoseconds would overflow `ticks * 10^9` before dividing by 10^9+1.
+      struct OddRatioClock {
+        using duration = std::chrono::duration<int64_t, std::ratio<1, 1000000001LL>>;
+        using time_point = std::chrono::time_point<OddRatioClock>;
+        static time_point now() { return time_point(duration(0)); }
+      };
+      const auto odd_dl = OddRatioClock::time_point(OddRatioClock::duration(10000000010LL));
+      grpc::ClientContext odd_ctx;
+      odd_ctx.set_deadline(odd_dl);
+      const auto odd_steady = grpc::internal::ToSteadyDeadline(odd_dl);
+      CHECK(odd_steady > steady_before + std::chrono::seconds(9));
+      CHECK(odd_steady < steady_before + std::chrono::seconds(12));
+
+      // Pre-1970 wall clock (now = -1 s) with max - 1ns deadline must saturate
+      // to SteadyTp::max() without signed overflow in `wall_deadline - now`.
+      struct Pre1970Clock {
+        using duration = std::chrono::nanoseconds;
+        using time_point = std::chrono::time_point<Pre1970Clock>;
+        static time_point now() { return time_point(std::chrono::seconds(-1)); }
+      };
+      CHECK(grpc::internal::ToSteadyDeadline(Pre1970Clock::time_point::max() -
+                                             std::chrono::nanoseconds(1)) ==
+            std::chrono::steady_clock::time_point::max());
+
+      // Native system_clock::max() - 1ns RPC saturates cleanly without UBSan UB.
+      grpc::ClientContext sys_far_ctx;
+      sys_far_ctx.set_deadline(std::chrono::system_clock::time_point::max() -
+                               std::chrono::nanoseconds(1));
+      std::string sys_far_resp;
+      const grpc::Status sys_far_s = grpc::internal::BlockingUnaryCallRaw(
+          ch.get(), kUnaryMethod, &sys_far_ctx, "", &sys_far_resp);
+      CHECK(sys_far_s.error_code() == grpc::StatusCode::UNAVAILABLE);
+
+      // NaN floating-point deadline fails fast as expired instead of UB.
+      const auto nan_dl =
+          DoubleSteadyTp(std::chrono::duration<double>(std::numeric_limits<double>::quiet_NaN()));
+      grpc::ClientContext nan_ctx;
+      nan_ctx.set_deadline(nan_dl);
+      std::string nan_resp;
+      const grpc::Status nan_s =
+          grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &nan_ctx, "", &nan_resp);
+      CHECK(nan_s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
     }
   }
 

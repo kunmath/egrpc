@@ -8,6 +8,7 @@
 #include <grpc/impl/connectivity_state.h>
 
 #include <chrono>
+#include <cmath>
 #include <ratio>
 #include <type_traits>
 
@@ -47,6 +48,7 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
   // EventThread::AddTimer arithmetic can overflow INT64_MAX.
   const double remaining_s = std::chrono::duration<double>(deadline.time_since_epoch()).count() -
                              std::chrono::duration<double>(now.time_since_epoch()).count();
+  if (std::isnan(remaining_s)) return steady_now;
   const double max_rem_s = std::chrono::duration<double>(safe_max - steady_now).count();
   if (remaining_s >= max_rem_s) {
     return SteadyTp::max();
@@ -61,7 +63,7 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
     const long double rem_ld =
         std::chrono::duration<long double>(deadline.time_since_epoch()).count() -
         std::chrono::duration<long double>(now.time_since_epoch()).count();
-    if (rem_ld <= 0.0L) return SteadyDur::zero();
+    if (std::isnan(rem_ld) || rem_ld <= 0.0L) return SteadyDur::zero();
     return std::chrono::duration_cast<SteadyDur>(std::chrono::duration<long double>(rem_ld));
   };
   if (remaining_s < 1e6) {
@@ -71,9 +73,20 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
         std::ratio_divide<typename Duration::period, typename ClockDur::period>::den == 1;
     constexpr bool kFinerExact =
         std::ratio_divide<typename ClockDur::period, typename Duration::period>::den == 1;
-    if constexpr (!kBothIntegral || (!kCoarserExact && !kFinerExact)) {
-      // Floating-point durations (e.g. duration<double>) or non-integral ratio
-      // multiples (e.g. ratio<1, 3>): compute directly in long double seconds.
+    // Require exact single-multiply or single-divide ratio to SteadyDur so
+    // duration_cast<SteadyDur> cannot overflow an intermediate product (e.g.
+    // ratio<1, 1000000001> multiplying by 10^9 before dividing by 10^9+1).
+    using DurToSteady = std::ratio_divide<typename Duration::period, typename SteadyDur::period>;
+    using ClockToSteady = std::ratio_divide<typename ClockDur::period, typename SteadyDur::period>;
+    constexpr bool kExactToSteady = (DurToSteady::num == 1 || DurToSteady::den == 1) &&
+                                    (ClockToSteady::num == 1 || ClockToSteady::den == 1);
+    constexpr bool kSameWidthOrWider =
+        sizeof(typename Duration::rep) >= sizeof(typename ClockDur::rep);
+    if constexpr (!kBothIntegral || (!kCoarserExact && !kFinerExact) || !kExactToSteady ||
+                  !kSameWidthOrWider) {
+      // Floating-point durations, non-integral ratios, ratios requiring a
+      // large intermediate product to reach SteadyDur, or narrower custom
+      // integer reps: compute directly in long double seconds.
       return clamp_add(wide_diff());
     } else if constexpr (std::is_same<Duration, ClockDur>::value) {
       if (deadline <= now) return steady_now;

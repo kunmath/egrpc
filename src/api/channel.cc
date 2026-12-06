@@ -100,15 +100,13 @@ bool ComputeDeadline(const std::optional<std::chrono::steady_clock::time_point>&
     return true;
   }
   if (wall_deadline == std::chrono::system_clock::time_point::max()) return true;
-  const auto now = std::chrono::system_clock::now();
-  if (wall_deadline <= now) return false;
-  const auto delta =
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(wall_deadline - now);
-  const auto steady_now = std::chrono::steady_clock::now();
-  if (delta >= std::chrono::steady_clock::time_point::max() - steady_now) {
-    return true;
-  }
-  *out = steady_now + delta;
+  // Delegate to ToSteadyDeadline so pre-1970 wall clocks cannot overflow
+  // `wall_deadline - now` and near-max deadlines get the same 1024 s guard
+  // band before EventThread::AddTimer.
+  const auto steady_tp = internal::ToSteadyDeadline(wall_deadline);
+  if (steady_tp == std::chrono::steady_clock::time_point::max()) return true;
+  if (steady_tp <= std::chrono::steady_clock::now()) return false;
+  *out = steady_tp;
   return true;
 }
 
