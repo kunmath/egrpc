@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <limits>
@@ -604,6 +605,44 @@ TEST_SUITE("credentials_compat") {
       const grpc::Status nan_s =
           grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &nan_ctx, "", &nan_resp);
       CHECK(nan_s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+
+      // Huge epoch offset where double subtraction would cancel to 0 while
+      // long double difference is 2^40 s (> SteadyTp::max): must saturate
+      // cleanly before casting to SteadyDur (no float-cast-overflow UB).
+      struct HugeEpochLongDoubleClock {
+        using duration = std::chrono::duration<long double>;
+        using time_point = std::chrono::time_point<HugeEpochLongDoubleClock>;
+        static time_point now() { return time_point(duration(std::ldexp(1.0L, 100))); }
+      };
+      const auto huge_ld_dl = HugeEpochLongDoubleClock::now() +
+                              HugeEpochLongDoubleClock::duration(std::ldexp(1.0L, 40));
+      CHECK(grpc::internal::ToSteadyDeadline(huge_ld_dl) ==
+            std::chrono::steady_clock::time_point::max());
+
+      // Billion-second ticks at 2^60 vs 2^60 + 10: must saturate cleanly
+      // without overflowing duration_cast<nanoseconds>.
+      struct BillionSecClock {
+        using duration = std::chrono::duration<int64_t, std::ratio<1000000000LL, 1>>;
+        using time_point = std::chrono::time_point<BillionSecClock>;
+        static time_point now() { return time_point(duration(int64_t{1} << 60)); }
+      };
+      CHECK(grpc::internal::ToSteadyDeadline(BillionSecClock::time_point(BillionSecClock::duration(
+                (int64_t{1} << 60) + 10))) == std::chrono::steady_clock::time_point::max());
+
+      // Extreme floating-point ratio whose ratio_divide against nanoseconds
+      // would overflow intmax_t at compile time if instantiated.
+      struct HugeRatioDoubleClock {
+        using duration = std::chrono::duration<double, std::ratio<10000000001LL, 10000000003LL>>;
+        using time_point = std::chrono::time_point<HugeRatioDoubleClock>;
+        static time_point now() { return time_point(duration(0.0)); }
+      };
+      const auto huge_ratio_dl =
+          HugeRatioDoubleClock::time_point(HugeRatioDoubleClock::duration(5.0));
+      grpc::ClientContext huge_ratio_ctx;
+      huge_ratio_ctx.set_deadline(huge_ratio_dl);
+      const auto huge_ratio_steady = grpc::internal::ToSteadyDeadline(huge_ratio_dl);
+      CHECK(huge_ratio_steady > steady_before + std::chrono::seconds(4));
+      CHECK(huge_ratio_steady < steady_before + std::chrono::seconds(7));
     }
   }
 
