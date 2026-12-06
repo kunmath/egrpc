@@ -21,6 +21,14 @@ bool Fail(std::string* error, const char* message) {
   return false;
 }
 
+bool HasControlChar(const std::string& s) {
+  for (const char c : s) {
+    const auto u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7f) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 ChannelConfig ChannelConfig::CellularProfile() {
@@ -36,8 +44,28 @@ ChannelConfig ChannelConfig::CellularProfile() {
 
 bool ChannelConfig::Validate(std::string* error) const {
   using std::chrono::milliseconds;
+  const bool have_paths = !client_cert_path.empty() || !client_key_path.empty();
+  const bool have_pem = !client_cert_pem.empty() || !client_key_pem.empty();
+  if (have_paths && have_pem) {
+    return Fail(error,
+                "mTLS client identity must be given either as file paths or as in-memory PEM, not "
+                "both");
+  }
   if (client_cert_path.empty() != client_key_path.empty()) {
     return Fail(error, "client_cert_path and client_key_path must be set together");
+  }
+  if (client_cert_pem.empty() != client_key_pem.empty()) {
+    return Fail(error, "client_cert_pem and client_key_pem must be set together");
+  }
+  if (HasControlChar(default_authority)) {
+    return Fail(error, "default_authority must not contain ASCII control characters");
+  }
+  if (HasControlChar(ssl_target_name_override)) {
+    return Fail(error, "ssl_target_name_override must not contain ASCII control characters");
+  }
+  if (!ssl_target_name_override.empty() && ssl_target_name_override[0] == '[' &&
+      internal::AuthorityHost(ssl_target_name_override).empty()) {
+    return Fail(error, "ssl_target_name_override has a malformed bracketed host");
   }
   if (max_concurrent_streams == 0) return Fail(error, "max_concurrent_streams must be > 0");
   if (keepalive_time <= milliseconds(0)) return Fail(error, "keepalive_time must be > 0");
@@ -145,12 +173,34 @@ std::shared_ptr<grpc::Channel> CreateChannel(const std::string& target,
   tls.ca_bundle_pem = config.ca_bundle_pem;
   tls.client_cert_path = config.client_cert_path;
   tls.client_key_path = config.client_key_path;
+  tls.client_cert_chain_pem = config.client_cert_pem;
+  tls.client_key_pem = config.client_key_pem;
   tls.insecure_skip_verify_for_testing_only = config.insecure_skip_verify_for_testing_only;
 
   internal::ChannelOptions options = internal::ChannelOptionsFromConfig(config);
 
+  // Mirror CreateCustomChannel's authority & TLS-name override semantics:
+  // ssl_target_name_override wins for TLS SNI/verification and also becomes the
+  // default :authority when default_authority is unset.
+  const std::string override_host = internal::AuthorityHost(config.ssl_target_name_override);
+  const bool has_override = !override_host.empty();
+  if (has_override) {
+    tls.server_name_override = override_host;
+    options.ssl_override_target_name = internal::AuthorityHost(
+        !config.default_authority.empty() ? config.default_authority
+                                          : config.ssl_target_name_override);
+  } else if (!config.default_authority.empty()) {
+    tls.server_name_override = internal::AuthorityHost(config.default_authority);
+  }
+  if (!config.default_authority.empty()) {
+    options.default_authority = config.default_authority;
+  } else if (has_override) {
+    options.default_authority = config.ssl_target_name_override;
+  }
+
   return grpc::Channel::FromImpl(
-      std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)));
+      std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)),
+      config.call_credentials);
 }
 
 }  // namespace egrpc

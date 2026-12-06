@@ -12,7 +12,7 @@ protobuf-lite: no Abseil, no c-ares, no vendored transport.
 
 | | |
 |---|---|
-| **Supported** | Unary calls with deadlines, server-streaming `ClientReader`, TLS with ALPN `h2` (optional mTLS), keepalive PING, reconnect with backoff and jitter, clean shutdown, `egrpc::resilient_stream`, `egrpc::ChannelConfig`, pluggable logging |
+| **Supported** | Unary calls with deadlines (`system_clock` or `steady_clock`), server-streaming `ClientReader`, TLS with ALPN `h2` (optional mTLS), call credentials (`AccessTokenCredentials`, `MetadataCredentialsPlugin`, `CompositeChannelCredentials`, `ClientContext::set_credentials`), keepalive PING, A62 reconnect with backoff and jitter, clean shutdown, `egrpc::resilient_stream`, `egrpc::ChannelConfig`, pluggable logging, CMake `find_package(egrpc)` + relocatable `egrpc.pc`, works with both `protobuf-lite` and full `protobuf` |
 | **Compile-present, runtime `UNIMPLEMENTED`** | Client streaming, bidi streaming, async `CompletionQueue` API, server-side generated classes, insecure (plaintext) channels |
 | **Permanently out of scope** | Server side, client/bidi streaming, xDS, interceptors, compression, c-ares, async completion queues |
 
@@ -71,11 +71,15 @@ cmake --build build-tsan -j && ctest --test-dir build-tsan --output-on-failure
 EGRPC_BUILD_DIR=build-tsan .venv/bin/pytest tests -v
 ```
 
-Install (headers, `libegrpc.so`, `libegrpc.a`, `egrpc.pc`):
+Install (headers, `libegrpc.so`, `libegrpc.a`, `egrpcConfig.cmake`, relocatable `egrpc.pc`):
 
 ```sh
 cmake --install build --prefix /usr/local
 ```
+
+Downstream CMake projects can use `find_package(egrpc CONFIG REQUIRED)` and
+link `egrpc::egrpc` (shared) or `egrpc::egrpc_static` (static), plus either
+`protobuf-lite` (for `LITE_RUNTIME` protos) or full `protobuf`.
 
 ## Usage
 
@@ -185,6 +189,7 @@ See [meta-egrpc/README.md](meta-egrpc/README.md) and
 
 - [docs/egrpc-design-and-plan.md](docs/egrpc-design-and-plan.md): authoritative design and plan
 - [docs/porting-guide.md](docs/porting-guide.md): moving an upstream gRPC C++ client to egrpc
+- [docs/porting-benchmarks.md](docs/porting-benchmarks.md): real-world embedded/IoT C++ porting benchmark candidates
 - [docs/codegen-pinning.md](docs/codegen-pinning.md): pinned protoc / `grpc_cpp_plugin`
 - [docs/interop.md](docs/interop.md): upstream interop subset
 - [docs/footprint-benchmark.md](docs/footprint-benchmark.md): size and memory vs upstream

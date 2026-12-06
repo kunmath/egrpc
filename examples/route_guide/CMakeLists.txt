@@ -17,4 +17,4 @@ set_source_files_properties(
 )
 
 target_include_directories(egrpc_route_guide_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/gen)
-target_link_libraries(egrpc_route_guide_client PRIVATE egrpc_static egrpc_warnings)
+target_link_libraries(egrpc_route_guide_client PRIVATE egrpc_static PkgConfig::ProtobufLite egrpc_warnings)

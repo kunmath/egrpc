@@ -113,17 +113,21 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
   tls.ca_bundle_pem = ssl.pem_root_certs;  // empty ⇒ system trust store
   tls.client_cert_chain_pem = ssl.pem_cert_chain;
   tls.client_key_pem = ssl.pem_private_key;
+  out->call_creds = creds->egrpc_call_credentials();
 
   // Honored args (design §4.5): keepalive (§5.2), reconnect backoff (§5.3),
-  // max message sizes, client idle timeout, primary user-agent, default
-  // authority, SSL target name override. Everything else is accepted and
-  // ignored.
+  // max concurrent streams, max message sizes, client idle timeout, primary
+  // user-agent, default authority, SSL target name override. Everything else
+  // is accepted and ignored.
   ChannelOptions& options = out->options;
   const auto& ints = args.egrpc_ints();
   auto int_arg = [&ints](const char* key) -> const int* {
     auto it = ints.find(key);
     return it == ints.end() ? nullptr : &it->second;
   };
+  if (const int* v = int_arg(GRPC_ARG_MAX_CONCURRENT_STREAMS); v && *v > 0) {
+    options.http2.max_concurrent_streams = static_cast<uint32_t>(*v);
+  }
   if (const int* v = int_arg(GRPC_ARG_KEEPALIVE_TIME_MS); v && *v > 0) {
     options.http2.keepalive_time = std::chrono::milliseconds(*v);
   }
@@ -233,8 +237,10 @@ std::shared_ptr<Channel> CreateCustomChannel(const std::string& target,
   egrpc::internal::ShimChannelSetup setup;
   Status status = egrpc::internal::BuildShimChannelSetup(target, creds, args, &setup);
   if (!status.ok()) return Channel::Lame(std::move(status));
-  return Channel::FromImpl(std::make_unique<egrpc::internal::ChannelImpl>(
-      setup.host, setup.port, std::move(setup.tls), std::move(setup.options)));
+  return Channel::FromImpl(
+      std::make_unique<egrpc::internal::ChannelImpl>(setup.host, setup.port, std::move(setup.tls),
+                                                     std::move(setup.options)),
+      std::move(setup.call_creds));
 }
 
 std::shared_ptr<Channel> CreateChannel(const std::string& target,

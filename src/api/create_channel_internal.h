@@ -21,6 +21,7 @@ struct ShimChannelSetup {
   uint16_t port = 0;
   TlsConfig tls;
   ChannelOptions options;
+  std::shared_ptr<grpc::CallCredentials> call_creds;
 };
 
 // Fills *out from the arguments of CreateCustomChannel. Returns OK, or the

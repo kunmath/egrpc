@@ -24,6 +24,7 @@ add_executable(egrpc_unit_tests
   test_tls_socket.cc
   test_resilient_stream.cc
   test_channel_connectivity.cc
+  test_credentials_and_compat.cc
 )
 
 target_include_directories(egrpc_unit_tests SYSTEM PRIVATE
@@ -31,7 +32,7 @@ target_include_directories(egrpc_unit_tests SYSTEM PRIVATE
 # Unit tests exercise internal headers directly (src/transport, src/core).
 target_include_directories(egrpc_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
 
-target_link_libraries(egrpc_unit_tests PRIVATE egrpc_static)
+target_link_libraries(egrpc_unit_tests PRIVATE egrpc_static PkgConfig::ProtobufLite)
 
 target_compile_options(egrpc_unit_tests PRIVATE -Wall -Wextra -Werror)
 

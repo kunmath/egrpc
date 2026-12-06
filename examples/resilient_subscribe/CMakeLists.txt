@@ -18,4 +18,4 @@ set_source_files_properties(
 )
 
 target_include_directories(egrpc_resilient_subscribe PRIVATE ${_rg_gen})
-target_link_libraries(egrpc_resilient_subscribe PRIVATE egrpc_static egrpc_warnings)
+target_link_libraries(egrpc_resilient_subscribe PRIVATE egrpc_static PkgConfig::ProtobufLite egrpc_warnings)

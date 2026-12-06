@@ -18,6 +18,7 @@ class ChannelImpl;
 
 namespace grpc {
 
+class CallCredentials;
 class ClientContext;
 class Channel;
 namespace internal {
@@ -64,13 +65,15 @@ class Channel final : public ChannelInterface {
   // A "lame" channel has no transport and fails every call with
   // `lame_status` — how InsecureChannelCredentials and other unsupported
   // configurations surface UNIMPLEMENTED in v0.1 (design §4.5).
-  static std::shared_ptr<Channel> FromImpl(std::unique_ptr<egrpc::internal::ChannelImpl> impl);
+  static std::shared_ptr<Channel> FromImpl(std::unique_ptr<egrpc::internal::ChannelImpl> impl,
+                                           std::shared_ptr<CallCredentials> call_creds = nullptr);
   static std::shared_ptr<Channel> Lame(Status lame_status);
 
  private:
   friend void experimental::ChannelResetConnectionBackoff(Channel* channel);
 
-  Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status);
+  Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status,
+          std::shared_ptr<CallCredentials> call_creds = nullptr);
 
   bool WaitForStateChangeImpl(grpc_connectivity_state last_observed,
                               std::chrono::steady_clock::time_point deadline) override;
@@ -80,6 +83,7 @@ class Channel final : public ChannelInterface {
   // ~Channel() explicitly calls impl_->Shutdown().
   const std::shared_ptr<egrpc::internal::ChannelImpl> impl_;  // null ⇒ lame
   const Status lame_status_;
+  const std::shared_ptr<CallCredentials> call_creds_;
 };
 
 }  // namespace grpc

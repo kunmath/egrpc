@@ -7,6 +7,7 @@
 #pragma once
 
 #include <grpcpp/client_context.h>
+#include <grpcpp/impl/call_raw.h>
 #include <grpcpp/impl/proto_utils.h>
 #include <grpcpp/support/status.h>
 
@@ -15,19 +16,7 @@
 
 namespace grpc {
 
-class ChannelInterface;
-class ClientContext;
-
 namespace internal {
-
-class RpcMethod;
-
-// Byte-level blocking unary call against a grpc::Channel; `channel` must be
-// one (the generated stub can only hold channels created by
-// grpc::CreateChannel). Implemented in src/api/channel.cc.
-Status BlockingUnaryCallRaw(ChannelInterface* channel, const RpcMethod& method,
-                            ClientContext* context, const std::string& request,
-                            std::string* response);
 
 // Matches the four-template-arg form the pinned plugin (gRPC v1.85.4)
 // generates: Base{Input,Output}Message select the SerializationTraits

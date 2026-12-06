@@ -6,6 +6,7 @@
 #pragma once
 
 #include <grpcpp/channel.h>
+#include <grpcpp/security/credentials.h>
 
 #include <chrono>
 #include <cstddef>
@@ -27,9 +28,20 @@ struct ChannelConfig {
   // neither is set, the system default trust store is used.
   std::string ca_bundle_path;
   std::string ca_bundle_pem;
-  // Optional mTLS client identity (PEM file paths; both or neither).
+  // Optional mTLS client identity: either PEM file paths (both or neither) or
+  // inline PEM buffers (both or neither), not both forms at once.
   std::string client_cert_path;
   std::string client_key_path;
+  std::string client_cert_pem;
+  std::string client_key_pem;
+  // Optional overrides matching GRPC_ARG_DEFAULT_AUTHORITY and
+  // GRPC_SSL_TARGET_NAME_OVERRIDE_ARG. Must not contain ASCII control
+  // characters.
+  std::string default_authority;
+  std::string ssl_target_name_override;
+  // Optional channel-level call credentials (e.g. AccessTokenCredentials or
+  // MetadataCredentialsFromPlugin), applied to every RPC on the channel.
+  std::shared_ptr<grpc::CallCredentials> call_credentials;
   // TEST RIGS ONLY: skips certificate chain and hostname verification.
   bool insecure_skip_verify_for_testing_only = false;
 

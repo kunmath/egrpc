@@ -6,6 +6,8 @@
 #pragma once
 
 #include <grpc/impl/compression_types.h>
+#include <grpcpp/impl/channel_interface.h>
+#include <grpcpp/security/credentials.h>
 #include <grpcpp/support/string_ref.h>
 
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace grpc {
@@ -33,9 +36,50 @@ class ClientContext {
   // Absolute deadline; enforced locally by the channel's EventThread timer
   // (including while queued) and encoded as the grpc-timeout header (§5.1,
   // §5.6). An already-expired deadline fails immediately with
-  // DEADLINE_EXCEEDED before anything is queued.
-  void set_deadline(const std::chrono::system_clock::time_point& deadline) { deadline_ = deadline; }
+  // DEADLINE_EXCEEDED before anything is queued. Accepts system_clock (as
+  // upstream) or any other std::chrono clock (e.g. steady_clock, which is
+  // immune to wall-clock NTP jumps on embedded devices).
+  void set_deadline(const std::chrono::system_clock::time_point& deadline) {
+    deadline_ = deadline;
+    steady_deadline_.reset();
+  }
+
+  template <typename Clock, typename Duration>
+  void set_deadline(const std::chrono::time_point<Clock, Duration>& deadline) {
+    const auto steady_tp = internal::ToSteadyDeadline(deadline);
+    steady_deadline_ = steady_tp;
+    if (steady_tp == std::chrono::steady_clock::time_point::max()) {
+      deadline_ = std::chrono::system_clock::time_point::max();
+      return;
+    }
+    const auto steady_now = std::chrono::steady_clock::now();
+    const auto sys_now = std::chrono::system_clock::now();
+    const double remaining_s = std::chrono::duration<double>(steady_tp - steady_now).count();
+    if (remaining_s <= 0.0) {
+      deadline_ = sys_now;
+      return;
+    }
+    const double max_rem_s = std::chrono::duration<double>(
+                                 std::chrono::system_clock::time_point::max().time_since_epoch())
+                                 .count() -
+                             std::chrono::duration<double>(sys_now.time_since_epoch()).count();
+    if (remaining_s >= max_rem_s) {
+      deadline_ = std::chrono::system_clock::time_point::max();
+    } else if (remaining_s < 1e6) {
+      deadline_ = sys_now + std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                steady_tp - steady_now);
+    } else {
+      deadline_ = sys_now + std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                std::chrono::duration<double>(remaining_s));
+    }
+  }
+
   std::chrono::system_clock::time_point deadline() const { return deadline_; }
+
+  // Per-call credentials (composed with any channel-level CallCredentials from
+  // CompositeChannelCredentials). Set before the RPC starts.
+  void set_credentials(const std::shared_ptr<CallCredentials>& creds) { creds_ = creds; }
+  std::shared_ptr<CallCredentials> credentials() const { return creds_; }
 
   // Initial metadata sent with the call, added before the RPC starts. Keys
   // are lowercased and `-bin` values base64-encoded by the core on the way
@@ -126,6 +170,11 @@ class ClientContext {
   friend class grpc::internal::ClientStreamRawImpl;
   friend class grpc::internal::ClientContextAccess;
 
+  bool IsCancelRequested() const {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    return cancel_requested_;
+  }
+
   // Binds a cancel action for an in-flight call. Returns true if TryCancel()
   // was already invoked on this context before the call started.
   bool BindCancel(std::function<void()> fn) {
@@ -147,6 +196,8 @@ class ClientContext {
   }
 
   std::chrono::system_clock::time_point deadline_ = std::chrono::system_clock::time_point::max();
+  std::optional<std::chrono::steady_clock::time_point> steady_deadline_;
+  std::shared_ptr<CallCredentials> creds_;
   bool wait_for_ready_ = false;
   bool egrpc_status_is_local_ = false;
   bool egrpc_initial_metadata_received_ = false;
@@ -167,7 +218,7 @@ class ClientContext {
 
   // Leaf lock guarding TryCancel() across caller threads (§5.7). Never held
   // while invoking *cancel_fn_.
-  std::mutex cancel_mu_;
+  mutable std::mutex cancel_mu_;
   bool cancel_requested_ = false;
   std::shared_ptr<std::function<void()>> cancel_fn_;
 };

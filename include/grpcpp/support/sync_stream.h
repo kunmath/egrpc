@@ -8,6 +8,7 @@
 #pragma once
 
 #include <grpcpp/client_context.h>
+#include <grpcpp/impl/call_raw.h>
 #include <grpcpp/impl/channel_interface.h>
 #include <grpcpp/impl/proto_utils.h>
 #include <grpcpp/impl/rpc_method.h>
@@ -64,22 +65,6 @@ class WriterInterface {
   virtual bool Write(const W& msg, WriteOptions options) = 0;
   bool Write(const W& msg) { return Write(msg, WriteOptions()); }
 };
-
-// Opaque byte-level server-streaming driver (implemented in src/api/channel.cc).
-class ClientStreamRaw {
- public:
-  virtual ~ClientStreamRaw() = default;
-  virtual void WaitForInitialMetadata() = 0;
-  virtual bool ReadRaw(std::string* response_bytes) = 0;
-  virtual bool NextMessageSize(uint32_t* sz) = 0;
-  virtual void CancelWithError(Status status) = 0;
-  virtual Status Finish() = 0;
-};
-
-std::unique_ptr<ClientStreamRaw> StartServerStreamRaw(ChannelInterface* channel,
-                                                      const RpcMethod& method,
-                                                      ClientContext* context,
-                                                      const std::string& request);
 
 }  // namespace internal
 

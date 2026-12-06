@@ -13,14 +13,14 @@ SRCREV ??= "${AUTOREV}"
 SRC_URI = "${EGRPC_SRC_URI}"
 S = "${WORKDIR}/git"
 
-DEPENDS = "nghttp2 openssl protobuf"
+DEPENDS = "nghttp2 openssl"
 
 inherit cmake pkgconfig
 
 EXTRA_OECMAKE = "-DEGRPC_BUILD_TESTS=OFF"
 
 PACKAGECONFIG ??= ""
-PACKAGECONFIG[examples] = "-DEGRPC_BUILD_EXAMPLES=ON,-DEGRPC_BUILD_EXAMPLES=OFF,protobuf-native egrpc-codegen-native"
+PACKAGECONFIG[examples] = "-DEGRPC_BUILD_EXAMPLES=ON,-DEGRPC_BUILD_EXAMPLES=OFF,protobuf protobuf-native egrpc-codegen-native"
 
 # Regenerate the example stubs in-recipe instead of using the checked-in
 # desktop copies: .pb.* with protobuf-native's protoc (must match the target
