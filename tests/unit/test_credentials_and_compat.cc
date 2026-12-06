@@ -614,10 +614,25 @@ TEST_SUITE("credentials_compat") {
         using time_point = std::chrono::time_point<HugeEpochLongDoubleClock>;
         static time_point now() { return time_point(duration(std::ldexp(1.0L, 100))); }
       };
-      const auto huge_ld_dl = HugeEpochLongDoubleClock::now() +
-                              HugeEpochLongDoubleClock::duration(std::ldexp(1.0L, 40));
-      CHECK(grpc::internal::ToSteadyDeadline(huge_ld_dl) ==
-            std::chrono::steady_clock::time_point::max());
+      if (std::numeric_limits<long double>::digits > std::numeric_limits<double>::digits) {
+        const auto huge_ld_dl = HugeEpochLongDoubleClock::now() +
+                                HugeEpochLongDoubleClock::duration(std::ldexp(1.0L, 40));
+        CHECK(grpc::internal::ToSteadyDeadline(huge_ld_dl) ==
+              std::chrono::steady_clock::time_point::max());
+      }
+
+      // Same-period integral clock near INT64_MAX with non-power-of-two ticks
+      // (600 ms at INT64_MAX - 6): subtracting ticks before scaling to long
+      // double must preserve a 5-tick (3 s) deadline instead of rounding to 0.
+      struct NearMax600MsClock {
+        using duration = std::chrono::duration<int64_t, std::ratio<3, 5>>;
+        using time_point = std::chrono::time_point<NearMax600MsClock>;
+        static time_point now() { return time_point(duration(duration::max().count() - 6)); }
+      };
+      const auto tick3s_dl = NearMax600MsClock::now() + NearMax600MsClock::duration(5);
+      const auto tick3s_steady = grpc::internal::ToSteadyDeadline(tick3s_dl);
+      CHECK(tick3s_steady > steady_before + std::chrono::seconds(2));
+      CHECK(tick3s_steady < steady_before + std::chrono::seconds(5));
 
       // Billion-second ticks at 2^60 vs 2^60 + 10: must saturate cleanly
       // without overflowing duration_cast<nanoseconds>.

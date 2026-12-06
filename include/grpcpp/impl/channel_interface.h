@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <type_traits>
 
 namespace grpc {
 
@@ -68,9 +69,25 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
   const SteadyTp safe_max = SteadyTp::max() - std::chrono::seconds(1024);
   const SteadyDur max_rem = safe_max - steady_now;
   const long double max_rem_ld = std::chrono::duration<long double>(max_rem).count();
-  const long double rem_ld =
-      std::chrono::duration<long double>(deadline.time_since_epoch()).count() -
-      std::chrono::duration<long double>(now.time_since_epoch()).count();
+  long double rem_ld;
+  if constexpr (std::is_same<Duration, typename Clock::duration>::value &&
+                std::is_integral<typename Duration::rep>::value) {
+    // Subtract integral ticks before scaling to `long double` seconds so
+    // distinct near-INT64_MAX ticks (e.g. 600 ms ticks at INT64_MAX - 6) do
+    // not round to the same floating-point timestamp.
+    if (deadline <= now) return steady_now;
+    const Duration now_d = now.time_since_epoch();
+    const Duration dl_d = deadline.time_since_epoch();
+    if (now_d < Duration::zero() && dl_d > Duration::max() + now_d) {
+      rem_ld = std::chrono::duration<long double>(dl_d).count() -
+               std::chrono::duration<long double>(now_d).count();
+    } else {
+      rem_ld = std::chrono::duration<long double>(deadline - now).count();
+    }
+  } else {
+    rem_ld = std::chrono::duration<long double>(deadline.time_since_epoch()).count() -
+             std::chrono::duration<long double>(now.time_since_epoch()).count();
+  }
   if (std::isnan(rem_ld) || rem_ld <= 0.0L) return steady_now;
   if (rem_ld >= max_rem_ld) return SteadyTp::max();
   const SteadyDur rem =
