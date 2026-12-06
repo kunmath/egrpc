@@ -554,10 +554,14 @@ def test_queued_call_pumps_after_flush_closes_malformed_stream(probe_bin, certs)
     - libnghttp2 < 1.67 (without CVE-2025-8671 backport) queues a stream-level
       RST_STREAM(PROTOCOL_ERROR) that closes stream 1 during FlushOutput(); the
       queued call behind max_concurrent_streams=1 must be pumped immediately
-      and succeed on stream 3.
+      and succeed on stream 3 of the same connection.
     - libnghttp2 >= 1.67 (or backported) terminates the session with
-      GOAWAY(PROTOCOL_ERROR); ChannelImpl must tear down promptly and fail both
-      calls with UNAVAILABLE (14) without stalling.
+      GOAWAY(PROTOCOL_ERROR); ChannelImpl tears down connection 1 promptly
+      (failing call 1 with UNAVAILABLE), transitions to IDLE (gRFC A62 —
+      losing a READY connection that carried a stream), and immediately
+      reconnects so queued call 2 runs as stream 1 on connection 2 (where the
+      server's per-connection malformed first response triggers a second
+      GOAWAY(PROTOCOL_ERROR) and fails call 2 with UNAVAILABLE too).
     """
     with H2TestServer(certs.cert, certs.key, max_concurrent_streams=1) as srv:
         result = _run_probe(
@@ -575,15 +579,18 @@ def test_queued_call_pumps_after_flush_closes_malformed_stream(probe_bin, certs)
             assert (1, _H2_PROTOCOL_ERROR) in resets, (
                 "expected RST_STREAM(PROTOCOL_ERROR) on stream 1"
             )
+            assert len(srv.connections) == 1, f"unexpected connections={len(srv.connections)}"
+            assert srv.requests == [1, 3], f"unexpected requests={srv.requests}"
         else:
             assert call1_status == 14, _fail_msg(result)
             assert call2_status == 14, _fail_msg(result)
             assert kv["CALL2_MSG"] == "", _fail_msg(result)
-            goaways = srv.wait_for_goaways(count=1, timeout=3.0)
-            assert (0, _H2_PROTOCOL_ERROR) in goaways, (
-                f"expected GOAWAY(0, PROTOCOL_ERROR), got goaways={goaways} resets={srv.resets}"
+            goaways = srv.wait_for_goaways(count=2, timeout=3.0)
+            assert goaways == [(0, _H2_PROTOCOL_ERROR), (0, _H2_PROTOCOL_ERROR)], (
+                f"expected two GOAWAY(0, PROTOCOL_ERROR), got goaways={goaways} resets={srv.resets}"
             )
-            assert srv.requests == [1], f"unexpected requests={srv.requests}"
+            assert len(srv.connections) == 2, f"unexpected connections={len(srv.connections)}"
+            assert srv.requests == [1, 1], f"unexpected requests={srv.requests}"
 
 
 def test_connection_protocol_error_tears_down_without_hanging(probe_bin, certs):
