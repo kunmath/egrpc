@@ -53,7 +53,9 @@ bool IsLegalHeaderValue(const std::string& value) {
 bool ValidateCredentialMetadata(const std::multimap<std::string, std::string>& md) {
   for (const auto& kv : md) {
     const std::string& key = kv.first;
-    if (key.empty() || IsConnectionOrReservedKey(key)) return false;
+    // Reject empty key, bare "-bin" (upstream requires a non-empty prefix),
+    // and reserved/connection-specific HTTP/2 headers.
+    if (key.empty() || key == "-bin" || IsConnectionOrReservedKey(key)) return false;
     for (const char c : key) {
       if (!IsLegalPluginKeyChar(c)) return false;
     }
@@ -72,7 +74,8 @@ class AccessTokenCallCredentials final : public CallCredentials {
 
   Status egrpc_apply_metadata(string_ref /*service_url*/, string_ref /*method_name*/,
                               const AuthContext& /*auth_context*/,
-                              std::multimap<std::string, std::string>* metadata) const override {
+                              std::multimap<std::string, std::string>* metadata,
+                              const std::function<Status()>& /*check_abort*/) const override {
     if (!IsLegalHeaderValue(header_value_)) {
       return Status(StatusCode::UNAVAILABLE, "Illegal metadata");
     }
@@ -95,7 +98,8 @@ class PluginCallCredentials final : public CallCredentials {
 
   Status egrpc_apply_metadata(string_ref service_url, string_ref method_name,
                               const AuthContext& auth_context,
-                              std::multimap<std::string, std::string>* metadata) const override {
+                              std::multimap<std::string, std::string>* metadata,
+                              const std::function<Status()>& /*check_abort*/) const override {
     if (!plugin_) return Status();
     std::multimap<grpc::string, grpc::string> produced;
     const Status s = plugin_->GetMetadata(service_url, method_name, auth_context, &produced);
@@ -129,10 +133,26 @@ class CompositeCallCredentialsImpl final : public CallCredentials {
 
   Status egrpc_apply_metadata(string_ref service_url, string_ref method_name,
                               const AuthContext& auth_context,
-                              std::multimap<std::string, std::string>* metadata) const override {
-    Status s = creds1_->egrpc_apply_metadata(service_url, method_name, auth_context, metadata);
-    if (!s.ok()) return s;
-    return creds2_->egrpc_apply_metadata(service_url, method_name, auth_context, metadata);
+                              std::multimap<std::string, std::string>* metadata,
+                              const std::function<Status()>& check_abort) const override {
+    if (check_abort) {
+      Status abort_s = check_abort();
+      if (!abort_s.ok()) return abort_s;
+    }
+    Status s1 = creds1_->egrpc_apply_metadata(service_url, method_name, auth_context, metadata,
+                                              check_abort);
+    if (check_abort) {
+      Status abort_s = check_abort();
+      if (!abort_s.ok()) return abort_s;
+    }
+    if (!s1.ok()) return s1;
+    Status s2 = creds2_->egrpc_apply_metadata(service_url, method_name, auth_context, metadata,
+                                              check_abort);
+    if (check_abort) {
+      Status abort_s = check_abort();
+      if (!abort_s.ok()) return abort_s;
+    }
+    return s2;
   }
 
  private:

@@ -16,6 +16,7 @@
 #include <grpcpp/support/status.h>
 #include <grpcpp/support/string_ref.h>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -32,9 +33,13 @@ class CallCredentials {
   // --- egrpc shim internal --------------------------------------------------
   // Appends auth metadata for one call on the caller thread. Returns OK or an
   // error status (matching upstream plugin failure semantics: UNAVAILABLE).
+  // When `check_abort` is non-empty, composite credentials invoke it before
+  // and after each child credential so cancellation or deadline expiry skips
+  // subsequent plugins and is never masked by a slow plugin failure.
   virtual Status egrpc_apply_metadata(string_ref service_url, string_ref method_name,
                                       const AuthContext& auth_context,
-                                      std::multimap<std::string, std::string>* metadata) const = 0;
+                                      std::multimap<std::string, std::string>* metadata,
+                                      const std::function<Status()>& check_abort = {}) const = 0;
 };
 
 // User-defined per-call metadata credentials plugin, matching upstream

@@ -15,10 +15,14 @@ namespace grpc {
 
 namespace internal {
 
-// Direct fast-path for native steady_clock::time_point: zero extra clock reads,
-// zero rounding, zero overflow.
+// Direct fast-path for native steady_clock::time_point: zero extra clock reads
+// and zero rounding. Saturates within 1024 s of SteadyTp::max() so downstream
+// `steady_clock::now() + (deadline - now)` in EventThread::AddTimer can never
+// overflow signed int64_t between two clock reads.
 inline std::chrono::steady_clock::time_point ToSteadyDeadline(
     std::chrono::steady_clock::time_point deadline) {
+  using SteadyTp = std::chrono::steady_clock::time_point;
+  if (deadline >= SteadyTp::max() - std::chrono::seconds(1024)) return SteadyTp::max();
   return deadline;
 }
 
@@ -36,56 +40,88 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
   if (deadline == std::chrono::time_point<Clock, Duration>::max()) return SteadyTp::max();
   const auto now = Clock::now();
   const auto steady_now = std::chrono::steady_clock::now();
+  const SteadyTp safe_max = SteadyTp::max() - std::chrono::seconds(1024);
   // Coarse range check in double seconds first to avoid signed overflow when
   // subtracting far-apart or differently-typed durations. Leave a 1024 s guard
-  // band below SteadyTp::max() so float rounding can never push the addition
-  // past INT64_MAX.
+  // band below SteadyTp::max() so neither float rounding nor downstream
+  // EventThread::AddTimer arithmetic can overflow INT64_MAX.
   const double remaining_s = std::chrono::duration<double>(deadline.time_since_epoch()).count() -
                              std::chrono::duration<double>(now.time_since_epoch()).count();
-  const double max_rem_s = std::chrono::duration<double>(SteadyTp::max() - steady_now).count();
-  if (remaining_s >= max_rem_s - 1024.0) {
+  const double max_rem_s = std::chrono::duration<double>(safe_max - steady_now).count();
+  if (remaining_s >= max_rem_s) {
     return SteadyTp::max();
   }
   if (remaining_s <= -1.0) return steady_now;
+  auto clamp_add = [&](SteadyDur rem) -> SteadyTp {
+    if (rem <= SteadyDur::zero()) return steady_now;
+    if (rem >= safe_max - steady_now) return SteadyTp::max();
+    return steady_now + rem;
+  };
+  auto wide_diff = [&]() -> SteadyDur {
+    const long double rem_ld =
+        std::chrono::duration<long double>(deadline.time_since_epoch()).count() -
+        std::chrono::duration<long double>(now.time_since_epoch()).count();
+    if (rem_ld <= 0.0L) return SteadyDur::zero();
+    return std::chrono::duration_cast<SteadyDur>(std::chrono::duration<long double>(rem_ld));
+  };
   if (remaining_s < 1e6) {
-    // Near deadline: compute exact integer remaining duration without widening
-    // an extreme absolute operand into a finer duration (which could overflow
-    // e.g. seconds -> nanoseconds near ClockDur::max()).
-    SteadyDur rem_steady;
-    if constexpr (std::is_same<Duration, ClockDur>::value) {
+    constexpr bool kBothIntegral = std::is_integral<typename Duration::rep>::value &&
+                                   std::is_integral<typename ClockDur::rep>::value;
+    constexpr bool kCoarserExact =
+        std::ratio_divide<typename Duration::period, typename ClockDur::period>::den == 1;
+    constexpr bool kFinerExact =
+        std::ratio_divide<typename ClockDur::period, typename Duration::period>::den == 1;
+    if constexpr (!kBothIntegral || (!kCoarserExact && !kFinerExact)) {
+      // Floating-point durations (e.g. duration<double>) or non-integral ratio
+      // multiples (e.g. ratio<1, 3>): compute directly in long double seconds.
+      return clamp_add(wide_diff());
+    } else if constexpr (std::is_same<Duration, ClockDur>::value) {
       if (deadline <= now) return steady_now;
-      rem_steady = std::chrono::duration_cast<SteadyDur>(deadline - now);
-    } else if constexpr (std::ratio_greater_equal<typename Duration::period,
-                                                  typename ClockDur::period>::value) {
-      // Duration is coarser than (or equal in period to) Clock::duration:
-      // truncate `now` toward zero in Duration (so |now_trunc| <= |now|,
-      // guaranteed representable in ClockDur even at ClockDur::min()/max()).
+      const ClockDur now_d = now.time_since_epoch();
+      const ClockDur dl_d = deadline.time_since_epoch();
+      // Guard against signed overflow when now < 0 < deadline (e.g. sub-ns
+      // femtosecond clocks spanning -5000 s to +5000 s).
+      if (now_d < ClockDur::zero() && dl_d > ClockDur::max() + now_d) {
+        return clamp_add(wide_diff());
+      }
+      return clamp_add(std::chrono::duration_cast<SteadyDur>(deadline - now));
+    } else if constexpr (kCoarserExact) {
+      // Duration is an exact integer multiple of Clock::duration: truncate
+      // `now` toward zero in Duration (|now_trunc| <= |now|, guaranteed
+      // representable in ClockDur even at ClockDur::min()/max()).
       const auto now_trunc = std::chrono::time_point_cast<Duration>(now);
+      const Duration nt_d = now_trunc.time_since_epoch();
+      const Duration dl_d = deadline.time_since_epoch();
+      if ((nt_d < Duration::zero() && dl_d > Duration::max() + nt_d) ||
+          (nt_d > Duration::zero() && dl_d < Duration::min() + nt_d)) {
+        return clamp_add(wide_diff());
+      }
       const auto whole_units = deadline - now_trunc;
-      const ClockDur sub_unit = now - std::chrono::time_point<Clock, ClockDur>(now_trunc);
+      const ClockDur sub_unit = now - std::chrono::time_point_cast<ClockDur>(now_trunc);
       const SteadyDur whole_steady = std::chrono::duration_cast<SteadyDur>(whole_units);
       const SteadyDur sub_steady = std::chrono::duration_cast<SteadyDur>(sub_unit);
       if (whole_steady <= sub_steady) return steady_now;
-      rem_steady = whole_steady - sub_steady;
+      return clamp_add(whole_steady - sub_steady);
     } else {
-      // Duration is finer than Clock::duration: truncate `deadline` toward zero
-      // in ClockDur (|dl_trunc| <= |deadline|, guaranteed representable in
-      // Duration), then add the signed sub-tick remainder.
+      // Clock::duration is an exact integer multiple of Duration: truncate
+      // `deadline` toward zero in ClockDur (|dl_trunc| <= |deadline|,
+      // guaranteed representable in Duration).
       const auto dl_trunc = std::chrono::time_point_cast<ClockDur>(deadline);
+      const ClockDur now_d = now.time_since_epoch();
+      const ClockDur dt_d = dl_trunc.time_since_epoch();
+      if ((now_d < ClockDur::zero() && dt_d > ClockDur::max() + now_d) ||
+          (now_d > ClockDur::zero() && dt_d < ClockDur::min() + now_d)) {
+        return clamp_add(wide_diff());
+      }
       const auto whole_ticks = dl_trunc - now;
-      const Duration sub_tick = deadline - std::chrono::time_point<Clock, Duration>(dl_trunc);
+      const Duration sub_tick = deadline - std::chrono::time_point_cast<Duration>(dl_trunc);
       const SteadyDur whole_steady = std::chrono::duration_cast<SteadyDur>(whole_ticks);
       const SteadyDur sub_steady = std::chrono::duration_cast<SteadyDur>(sub_tick);
-      rem_steady = whole_steady + sub_steady;
-      if (rem_steady <= SteadyDur::zero()) return steady_now;
+      return clamp_add(whole_steady + sub_steady);
     }
-    if (rem_steady >= SteadyTp::max() - steady_now) return SteadyTp::max();
-    return steady_now + rem_steady;
   }
-  const auto rem_far =
-      std::chrono::duration_cast<SteadyDur>(std::chrono::duration<double>(remaining_s));
-  if (rem_far >= SteadyTp::max() - steady_now) return SteadyTp::max();
-  return steady_now + rem_far;
+  return clamp_add(
+      std::chrono::duration_cast<SteadyDur>(std::chrono::duration<double>(remaining_s)));
 }
 
 }  // namespace internal

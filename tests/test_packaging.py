@@ -307,6 +307,9 @@ def test_cmake_find_package_shared_only_sdk_layout(installed_prefix, tmp_path):
             str(bld_dir),
             "-DCMAKE_CXX_COMPILER=" + cxx,
             "-DCMAKE_PREFIX_PATH={}".format(sdk_prefix),
+            # Prove shared-only SDKs do not even search for OpenSSL or Nghttp2.
+            "-DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON",
+            "-DCMAKE_DISABLE_FIND_PACKAGE_Nghttp2=ON",
         ],
         check=True,
         capture_output=True,
@@ -422,13 +425,26 @@ def test_pkgconfig_sysroot_shared_and_static_link(installed_prefix, tmp_path):
     res = subprocess.run([str(out_shared)], capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, (res.stdout, res.stderr)
 
-    # Static archive link: pkg-config --static adds private deps (ssl/crypto/nghttp2/pthread),
-    # while the consumer selects libegrpc.a explicitly when libegrpc.so is also present.
-    # Drop PKG_CONFIG_SYSROOT_DIR for system deps (libssl/libnghttp2 live on host, not in sysroot).
-    host_dep_libs = subprocess.check_output(
-        ["pkg-config", "--libs", "libnghttp2", "openssl"], text=True
+    # Verify `pkg-config --static --libs egrpc` directly (Requires.private +
+    # Libs.private) without PKG_CONFIG_SYSROOT_DIR so host openssl/libnghttp2
+    # .pc files resolve cleanly.
+    host_pc_env = os.environ.copy()
+    host_pc_env["PKG_CONFIG_PATH"] = env["PKG_CONFIG_PATH"]
+    host_pc_env.pop("PKG_CONFIG_SYSROOT_DIR", None)
+    static_pc_libs = subprocess.check_output(
+        ["pkg-config", "--static", "--libs", "egrpc"], env=host_pc_env, text=True
     ).split()
+    for required_flag in ("-lnghttp2", "-lssl", "-lcrypto", "-pthread"):
+        assert required_flag in static_pc_libs, static_pc_libs
+
+    # Static archive link: pass explicit libegrpc.a path alongside the private
+    # dependency flags returned by `pkg-config --static --libs egrpc`.
     a_path = _find_installed_lib(sysroot, "libegrpc.a")
+    static_cmd_libs = [
+        str(a_path) if tok == "-legrpc" else tok
+        for tok in static_pc_libs
+        if not tok.startswith("-L")
+    ]
     out_static = tmp_path / "pc_static"
     subprocess.run(
         [
@@ -437,9 +453,7 @@ def test_pkgconfig_sysroot_shared_and_static_link(installed_prefix, tmp_path):
             *san_flags,
             str(src),
             *cflags,
-            str(a_path),
-            *host_dep_libs,
-            "-pthread",
+            *static_cmd_libs,
             "-o",
             str(out_static),
         ],

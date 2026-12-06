@@ -22,8 +22,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <ratio>
 #include <string>
 #include <thread>
 #include <utility>
@@ -90,6 +94,28 @@ class RecordingPlugin final : public grpc::MetadataCredentialsPlugin {
   std::shared_ptr<std::atomic<int>> invocations_;
 };
 
+// Deterministic callback plugin: runs `on_enter` synchronously during
+// GetMetadata (used to trigger TryCancel without sleep races).
+class CallbackPlugin final : public grpc::MetadataCredentialsPlugin {
+ public:
+  CallbackPlugin(std::function<grpc::Status()> fn,
+                 std::shared_ptr<std::atomic<int>> invocations = nullptr)
+      : fn_(std::move(fn)), invocations_(std::move(invocations)) {}
+
+  grpc::Status GetMetadata(grpc::string_ref /*service_url*/, grpc::string_ref /*method_name*/,
+                           const grpc::AuthContext& /*channel_auth_context*/,
+                           std::multimap<grpc::string, grpc::string>* metadata) override {
+    if (invocations_) invocations_->fetch_add(1, std::memory_order_relaxed);
+    grpc::Status s = fn_ ? fn_() : grpc::Status::OK;
+    if (s.ok()) metadata->emplace("x-cb", "ok");
+    return s;
+  }
+
+ private:
+  std::function<grpc::Status()> fn_;
+  std::shared_ptr<std::atomic<int>> invocations_;
+};
+
 std::shared_ptr<grpc::ChannelCredentials> DefaultSsl() {
   return grpc::SslCredentials(grpc::SslCredentialsOptions{});
 }
@@ -147,6 +173,7 @@ TEST_SUITE("credentials_compat") {
       const std::vector<std::pair<std::string, std::string>> bad_pairs = {
           {"", "val"},
           {"-bin", std::string("\x00\x01", 2)},
+          {"-bin", "ascii-text"},
           {"Upper-Case", "val"},
           {":authority", "evil.example"},
           {"content-type", "text/plain"},
@@ -295,18 +322,80 @@ TEST_SUITE("credentials_compat") {
       }
       {
         grpc::ClientContext ctx;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered = false;
+        bool cancelled = false;
+        auto latch_fail = grpc::MetadataCredentialsFromPlugin(std::make_unique<CallbackPlugin>([&] {
+          std::unique_lock<std::mutex> lk(mu);
+          entered = true;
+          cv.notify_one();
+          cv.wait(lk, [&] { return cancelled; });
+          return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "slow-err");
+        }));
+        auto ch_latch = grpc::CreateChannel(
+            "127.0.0.1:1", grpc::CompositeChannelCredentials(DefaultSsl(), latch_fail));
         ctx.set_credentials(second_plugin);
-        std::thread canceller([&ctx] {
-          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::thread canceller([&] {
+          std::unique_lock<std::mutex> lk(mu);
+          cv.wait(lk, [&] { return entered; });
           ctx.TryCancel();
+          cancelled = true;
+          cv.notify_one();
         });
         std::string resp;
         const grpc::Status s =
-            grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
+            grpc::internal::BlockingUnaryCallRaw(ch_latch.get(), kUnaryMethod, &ctx, "", &resp);
         canceller.join();
         CHECK(s.error_code() == grpc::StatusCode::CANCELLED);
         CHECK(ctx.egrpc_status_is_local());
         CHECK(per_call_runs->load() == 0);
+      }
+    }
+
+    SUBCASE("nested CompositeCallCredentials skips second callback on deadline or cancellation") {
+      auto second_runs = std::make_shared<std::atomic<int>>(0);
+      auto second_plugin = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+          nullptr, std::multimap<std::string, std::string>{{"x-k2", "v2"}}, grpc::Status::OK,
+          std::chrono::milliseconds(0), second_runs));
+
+      // Deadline expires during first child of CompositeCallCredentials.
+      {
+        auto slow_first = grpc::MetadataCredentialsFromPlugin(std::make_unique<RecordingPlugin>(
+            nullptr, std::multimap<std::string, std::string>{{"x-k1", "v1"}}, grpc::Status::OK,
+            std::chrono::milliseconds(40)));
+        auto nested = grpc::CompositeCallCredentials(slow_first, second_plugin);
+        auto ch = grpc::CreateChannel("127.0.0.1:1",
+                                      grpc::CompositeChannelCredentials(DefaultSsl(), nested));
+        grpc::ClientContext ctx;
+        ctx.set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+        std::string resp;
+        const grpc::Status s =
+            grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
+        CHECK(s.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
+        CHECK(ctx.egrpc_status_is_local());
+        CHECK(second_runs->load() == 0);
+      }
+
+      // TryCancel fires during first child of nested CompositeCallCredentials.
+      {
+        grpc::ClientContext ctx;
+        auto cancel_first =
+            grpc::MetadataCredentialsFromPlugin(std::make_unique<CallbackPlugin>([&ctx] {
+              ctx.TryCancel();
+              return grpc::Status::OK;
+            }));
+        auto nested = grpc::CompositeCallCredentials(
+            grpc::CompositeCallCredentials(grpc::AccessTokenCredentials("tok"), cancel_first),
+            second_plugin);
+        auto ch = grpc::CreateChannel("127.0.0.1:1",
+                                      grpc::CompositeChannelCredentials(DefaultSsl(), nested));
+        std::string resp;
+        const grpc::Status s =
+            grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &ctx, "", &resp);
+        CHECK(s.error_code() == grpc::StatusCode::CANCELLED);
+        CHECK(ctx.egrpc_status_is_local());
+        CHECK(second_runs->load() == 0);
       }
     }
 
@@ -426,11 +515,50 @@ TEST_SUITE("credentials_compat") {
       CHECK(converted_min > steady_before + std::chrono::milliseconds(500));
       CHECK(converted_min < steady_before + std::chrono::seconds(3));
 
-      // Near steady_clock::time_point::max() must saturate cleanly to max() without UB.
+      // Near steady_clock::time_point::max() must saturate cleanly to max()
+      // and never overflow EventThread::AddTimer on an actual RPC under UBSan.
       grpc::ClientContext far_ctx;
       far_ctx.set_deadline(std::chrono::steady_clock::time_point::max() -
-                           std::chrono::microseconds(1));
+                           std::chrono::nanoseconds(1));
       CHECK(far_ctx.deadline() == std::chrono::system_clock::time_point::max());
+      std::string far_resp;
+      const grpc::Status far_s =
+          grpc::internal::BlockingUnaryCallRaw(ch.get(), kUnaryMethod, &far_ctx, "", &far_resp);
+      CHECK(far_s.error_code() == grpc::StatusCode::UNAVAILABLE);
+
+      // Floating-point durations (duration<double>) and non-integral ratios
+      // (ratio<1, 3>) must compile and convert cleanly.
+      using DoubleSteadyTp =
+          std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>;
+      const auto dbl_dl = DoubleSteadyTp(
+          std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()) +
+          std::chrono::duration<double>(0.5));
+      grpc::ClientContext dbl_ctx;
+      dbl_ctx.set_deadline(dbl_dl);
+      CHECK(dbl_ctx.deadline() > std::chrono::system_clock::now());
+
+      using ThirdSec = std::chrono::duration<int64_t, std::ratio<1, 3>>;
+      using ThirdSysTp = std::chrono::time_point<std::chrono::system_clock, ThirdSec>;
+      const auto third_dl =
+          std::chrono::time_point_cast<ThirdSec>(std::chrono::system_clock::now()) + ThirdSec(6);
+      grpc::ClientContext third_ctx;
+      third_ctx.set_deadline(ThirdSysTp(third_dl));
+      CHECK(third_ctx.deadline() > std::chrono::system_clock::now());
+
+      // Signed 64-bit femtosecond clock at -5000 s vs deadline at +5000 s:
+      // difference is 10^19 fs (> INT64_MAX), must not overflow subtraction.
+      struct FemtoClock {
+        using duration = std::chrono::duration<int64_t, std::femto>;
+        using time_point = std::chrono::time_point<FemtoClock>;
+        static time_point now() {
+          return time_point(std::chrono::duration_cast<duration>(std::chrono::seconds(-5000)));
+        }
+      };
+      const auto femto_dl = FemtoClock::time_point(
+          std::chrono::duration_cast<FemtoClock::duration>(std::chrono::seconds(5000)));
+      const auto femto_steady = grpc::internal::ToSteadyDeadline(femto_dl);
+      CHECK(femto_steady > steady_before + std::chrono::seconds(9995));
+      CHECK(femto_steady < steady_before + std::chrono::seconds(10005));
     }
   }
 

@@ -151,7 +151,10 @@ g++ -std=c++17 main.cc ... $(pkg-config --cflags egrpc protobuf-lite) \
 `egrpc.pc` records the configured `CMAKE_INSTALL_PREFIX` so it works cleanly
 with `PKG_CONFIG_SYSROOT_DIR` under both Yocto's freedesktop `pkg-config` and
 `pkgconf` (pass `-DCMAKE_INSTALL_PREFIX=...` at configure time, or stage with
-`DESTDIR`).
+`DESTDIR`). Note that `egrpc.pc` lists `Requires.private: libnghttp2 openssl`,
+so `pkg-config egrpc` expects `libnghttp2.pc` and `openssl.pc` to be visible
+on `PKG_CONFIG_PATH`; shared-only SDKs without those `-dev` packages should use
+CMake `find_package(egrpc CONFIG REQUIRED)` instead.
 
 Remove `grpc++`, `grpc`, `gpr`, Abseil, c-ares and re2 from your link line;
 egrpc does not need them. (On scarthgap, protobuf-lite 4.25.8 itself pulls in

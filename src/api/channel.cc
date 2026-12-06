@@ -165,17 +165,20 @@ Status ApplyCallCredentials(const std::shared_ptr<CallCredentials>& channel_cred
   MakeServiceUrlAndMethod(authority, full_method_name, &service_url, &method_name);
   internal::SimpleAuthContext auth_ctx;
   std::multimap<std::string, std::string> cred_md;
+  const std::function<Status()> check_abort = [&context, &deadline]() {
+    return CheckCancelOrDeadline(context, deadline);
+  };
   if (channel_creds) {
     Status s = channel_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
-                                                   auth_ctx, &cred_md);
-    Status abort_s = CheckCancelOrDeadline(context, deadline);
+                                                   auth_ctx, &cred_md, check_abort);
+    Status abort_s = check_abort();
     if (!abort_s.ok()) return abort_s;
     if (!s.ok()) return s;
   }
   if (call_creds) {
     Status s = call_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
-                                                auth_ctx, &cred_md);
-    Status abort_s = CheckCancelOrDeadline(context, deadline);
+                                                auth_ctx, &cred_md, check_abort);
+    Status abort_s = check_abort();
     if (!abort_s.ok()) return abort_s;
     if (!s.ok()) return s;
   }
