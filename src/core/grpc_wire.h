@@ -44,8 +44,8 @@ enum class StatusCode : int {
 StatusCode HttpStatusToGrpcCode(int http_status);
 
 // Parses a grpc-status trailer value: a base-10 non-negative integer with no
-// leading/trailing garbage. Values in [0, 16] map to their code; larger valid
-// integers map to kUnknown (matching upstream's unknown-code handling).
+// leading/trailing garbage. Values up to INT32_MAX pass through unchanged
+// (including codes above 16, as upstream); larger ones map to kUnknown.
 // Returns false on a non-integer (the caller then maps the call to kUnknown
 // per §5.5, upstream's malformed-grpc-status fallback).
 bool ParseGrpcStatus(const std::string& value, StatusCode* code);
@@ -128,6 +128,10 @@ std::string PercentDecode(const std::string& in);
 // accepts padded and unpadded input (spec requires accepting both). Decode
 // returns false on non-base64 characters or an impossible length.
 std::string Base64Encode(const std::string& in);
+// True if every comma-separated element of a received `-bin` header value
+// (optional space/tab around each) is canonical base64, padded or not.
+bool IsValidBinHeaderValue(const std::string& value);
+
 bool Base64Decode(const std::string& in, std::string* out);
 
 }  // namespace internal

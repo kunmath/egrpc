@@ -79,6 +79,14 @@ bool Backoff::CheckAndResetIfStable(TimePoint now) {
   return true;
 }
 
+void Backoff::OnConnectionLost(TimePoint now) {
+  if (IsStable(now)) {
+    Reset();
+  } else {
+    ready_since_.reset();
+  }
+}
+
 Backoff::Step Backoff::OnFailure(TimePoint now) {
   if (IsStable(now)) Reset();
   ready_since_.reset();
@@ -100,6 +108,12 @@ Backoff::Step Backoff::OnFailure(TimePoint now) {
     factor += dist(rng_);
   }
   return Step{ToMs(base_ms * factor), CurrentConnectTimeout()};
+}
+
+void Backoff::ResetAttempts() {
+  const auto ready_since = ready_since_;
+  Reset();
+  ready_since_ = ready_since;
 }
 
 void Backoff::Reset() {

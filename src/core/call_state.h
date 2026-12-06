@@ -56,6 +56,12 @@ Http2Session::HeaderList BuildRequestHeaders(const std::string& authority,
                                              const Http2Session::HeaderList& metadata = {},
                                              const std::string& user_agent_prefix = {});
 
+// Upstream's client-side metadata legality check, applied before a call is
+// queued: keys (after lowercasing) must be non-empty [0-9a-z_.-]+ and not an
+// HTTP/2 connection-specific header; non-`-bin` values must be printable
+// ASCII (0x20-0x7E). Returns false with `*error` set on the first violation.
+bool ValidateOutgoingMetadata(const Http2Session::HeaderList& metadata, std::string* error);
+
 enum class CallMode { kUnary, kServerStreaming };
 
 // Where a call's terminal status came from (design §4.6: resilient_stream
@@ -123,6 +129,16 @@ class CallCompletion {
   // True once the call has reached CLOSED (may still have queued messages to
   // drain in streaming mode unless DiscardQueued was called).
   bool is_done() const;
+  // Peer of the call (upstream ClientContext::peer()): the connection it was
+  // submitted on, else the channel target. Any thread.
+  void SetPeer(std::string peer) {
+    std::lock_guard<std::mutex> lock(mu_);
+    peer_ = std::move(peer);
+  }
+  std::string peer() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return peer_;
+  }
 
   // Discards any unread queued streaming messages.
   void DiscardQueued();
@@ -158,6 +174,7 @@ class CallCompletion {
 
   mutable std::mutex mu_;
   std::condition_variable cv_;
+  std::string peer_;
   bool cancel_requested_ = false;
   bool initial_metadata_ready_ = false;
   Http2Session::HeaderList initial_metadata_;
@@ -205,6 +222,15 @@ class CallState {
   // returns).
   size_t OnData(const uint8_t* data, size_t len);
   void OnTrailers(Http2Session::HeaderList trailers);
+  // The peer sent RST_STREAM (fires before OnClose). Lets a reset carrying
+  // NO_ERROR map to INTERNAL instead of being read as a clean close.
+  void OnPeerReset() { peer_reset_ = true; }
+  // A response HEADERS block exceeded the metadata limit: fails the call with
+  // RESOURCE_EXHAUSTED and invokes hooks_.on_protocol_error.
+  void OnMetadataTooLarge();
+  // A received `-bin` metadata value is not valid base64: fails the call with
+  // INTERNAL and invokes hooks_.on_protocol_error, as upstream does.
+  void OnMalformedBinaryMetadata(const std::string& key);
   // Stream closed on the wire (fires once per stream). For streaming calls
   // with complete messages still waiting in the scanner behind a full delivery
   // queue, transitions to kDraining instead of closing immediately.
@@ -275,6 +301,7 @@ class CallState {
 
   bool wire_closed_ = false;
   uint32_t wire_close_error_code_ = 0;
+  bool peer_reset_ = false;
 };
 
 }  // namespace internal

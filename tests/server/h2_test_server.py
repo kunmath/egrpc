@@ -106,6 +106,41 @@ auto-ack PINGs.
     auto-acked). Honors ``max_concurrent_streams``. Unlike the legacy
     "stall_streams", a client observing initial metadata knows the server
     has received the whole request.
+  - "edge_cases": OK service, except by request path (on StreamEnded):
+      ".../HugeTrailers": 200 headers + one Feature + trailers grpc-status: 0
+        followed by 300 identical "x-big: <3000 bytes>" entries (HPACK
+        indexes the repeat, so the wire block is small but the decoded size
+        is ~900 KB);
+      ".../RstNoErrorAfterHeaders": 200 headers, then RST_STREAM(NO_ERROR)
+        with no trailers;
+      ".../OkNoMessage": 200 headers + trailers grpc-status: 0, no DATA;
+      ".../OkTwoMessages": 200 headers + two Features + grpc-status: 0;
+      ".../TwoMessagesNoTrailers": 200 headers + two Features, then the
+        stream is left open (no trailers, no RST_STREAM);
+      ".../TwoMessagesThenError": 200 headers + two Features + trailers
+        grpc-status: 9 (FAILED_PRECONDITION), grpc-message "two then error";
+      ".../BadBinInitial": 200 headers carrying "x-init-bin: AAE,!!" (one
+        element not base64) + one Feature + grpc-status: 0;
+      ".../BadBinTrailers": 200 headers + one Feature + trailers
+        grpc-status: 0 + "x-trace-bin: AB" (nonzero unused base64 bits);
+      ".../GoodBin": 200 headers carrying "x-init-bin: AAE" + one Feature
+        + trailers grpc-status: 0 + "x-multi-bin: AAE, AAI=".
+  - "early_status_no_read": the listen socket uses a 64 KiB SO_RCVBUF and
+    the SETTINGS advertise INITIAL_WINDOW_SIZE = 16 MiB plus a +16 MiB
+    connection WINDOW_UPDATE. On the first request HEADERS the server stops
+    reading the socket; 200 ms later it sends trailers-only HEADERS
+    (grpc-status: 3, END_STREAM) and keeps not reading for 5 s (then
+    discards input). A client uploading a large request is then blocked on
+    TCP backpressure, not HTTP/2 flow control, while the status arrives.
+  - "settings_then_goaway": every connection gets the server SETTINGS and a
+    raw GOAWAY(NO_ERROR, last_stream_id=0) in a single write (so the client
+    sees READY and the GOAWAY in one read, before any stream is opened),
+    then input is discarded until the client closes (1 s cap). A server
+    that is "up" but never serves anything.
+  - "goaway_idle_then_ok": connection 1 sends its SETTINGS, stays healthy
+    (auto-acks PINGs, never sees a stream) for hold_ms, then sends a raw
+    GOAWAY(NO_ERROR, last_stream_id=0) and discards input until the client
+    closes (2 s grace). Connections 2+ get OK service.
 
 Per-connection records (``connections`` / ``wait_for_connections``) carry:
 index, accepted, tls_done, settings_sent, remote_settings, closed (monotonic
@@ -145,7 +180,17 @@ _MULTI_CONN_MODES = (
     "shutdown_blackhole",
     "shutdown_blackhole_large_window",
     "stall_after_headers",
+    "edge_cases",
+    "early_status_no_read",
+    "settings_then_goaway",
+    "goaway_idle_then_ok",
 )
+
+# "early_status_no_read": advertised windows, stall before the early status,
+# and how long the server keeps not reading after it.
+_HUGE_WINDOW_BYTES = 16 * 1024 * 1024
+_EARLY_STATUS_DELAY_S = 0.2
+_NO_READ_S = 5.0
 
 # "shutdown_blackhole_large_window": advertised stream (SETTINGS) and
 # connection (WINDOW_UPDATE increment) flow-control window.
@@ -434,6 +479,10 @@ class H2TestServer:
     def start(self):
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self._mode == "early_status_no_read":
+            # Inherited by accepted sockets; fixes the receive window small so
+            # a non-reading server back-pressures the client quickly.
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         self._listener.bind(("127.0.0.1", self._bind_port))
         self._listener.listen(8)
         self._listener.settimeout(0.25)
@@ -874,8 +923,16 @@ class H2TestServer:
             return "headers_then_blackhole"
         if mode == "stall_after_headers":
             return "headers_on_end_then_stall"
+        if mode == "edge_cases":
+            return "edge_cases"
+        if mode == "early_status_no_read":
+            return "early_status_no_read"
+        if mode == "settings_then_goaway":
+            return "settings_then_goaway"
         if index > 1:
             return "ok"
+        if mode == "goaway_idle_then_ok":
+            return "goaway_after_hold"
         return {
             "drop_first_then_ok": "drop_on_request",
             "blackhole_after_first_rpc": "ok_then_blackhole",
@@ -930,12 +987,34 @@ class H2TestServer:
             config=h2.config.H2Configuration(client_side=False)
         )
         h2conn.initiate_connection()
+        if behavior == "settings_then_goaway":
+            goaway = _raw_h2_frame(_H2_FRAME_GOAWAY, 0, 0, struct.pack("!II", 0, 0))
+            conn.sendall(h2conn.data_to_send() + goaway)
+            now = time.monotonic()
+            self._set_conn(cs, "settings_sent", now)
+            self._set_conn(cs, "goaway_sent", now)
+            # Read (and drop) until the client closes, so close() never
+            # turns unread input into an RST that could race the GOAWAY.
+            deadline = now + 1.0
+            while not self._stop.is_set() and time.monotonic() < deadline:
+                conn.settimeout(max(0.005, deadline - time.monotonic()))
+                try:
+                    if not conn.recv(65535):
+                        return
+                except (socket.timeout, ssl.SSLError, OSError):
+                    return
+            return
         settings_to_update = {}
         if self._max_concurrent_streams is not None:
             settings_to_update[h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS] = int(
                 self._max_concurrent_streams
             )
         large_window = self._mode == "shutdown_blackhole_large_window"
+        huge_window = behavior == "early_status_no_read"
+        if huge_window and self._initial_window_size is None:
+            settings_to_update[h2.settings.SettingCodes.INITIAL_WINDOW_SIZE] = (
+                _HUGE_WINDOW_BYTES
+            )
         if self._initial_window_size is not None:
             settings_to_update[h2.settings.SettingCodes.INITIAL_WINDOW_SIZE] = int(
                 self._initial_window_size
@@ -951,6 +1030,8 @@ class H2TestServer:
             # SETTINGS -- i.e. well before the first stream's headers and the
             # blackhole -- so the client's connection send window is ~4 MiB.
             h2conn.increment_flow_control_window(_LARGE_WINDOW_BYTES)
+        if huge_window:
+            h2conn.increment_flow_control_window(_HUGE_WINDOW_BYTES)
         conn.sendall(h2conn.data_to_send())
         settings_sent = time.monotonic()
         self._set_conn(cs, "settings_sent", settings_sent)
@@ -967,11 +1048,14 @@ class H2TestServer:
             self._set_conn(cs, "goaway_sent", time.monotonic())
 
         close_at = settings_sent + self._hold_s if behavior == "flap" else None
+        goaway_at = settings_sent + self._hold_s if behavior == "goaway_after_hold" else None
         # phase: "h2" (normal framing), "silent_read" (never write; parse raw
         # frames only to record PINGs), "discard" (read and drop until EOF or
-        # discard_deadline), "dead" (no reads, no writes).
+        # discard_deadline), "dead" (no reads, no writes), "no_read" (run
+        # timers and write, but never read, until resume_at; then discard).
         phase = "h2"
         discard_deadline = None
+        resume_at = None
         timers = []  # [(due_monotonic, fn)]
         stream_paths = {}
         request_sids = []
@@ -987,8 +1071,28 @@ class H2TestServer:
             if phase == "dead":
                 self._stop.wait(0.1)
                 continue
+            if phase == "no_read":
+                due = [t for t in timers if t[0] <= now]
+                if due:
+                    timers = [t for t in timers if t[0] > now]
+                    for _, fn in due:
+                        fn()
+                    flush()
+                if now >= resume_at:
+                    phase = "discard"
+                    discard_deadline = now + _NO_READ_S
+                    continue
+                wake = [0.02, resume_at - now] + [t[0] - now for t in timers]
+                self._stop.wait(max(0.001, min(wake)))
+                continue
             if phase == "discard" and now >= discard_deadline:
                 return
+            if goaway_at is not None and now >= goaway_at:
+                goaway_at = None
+                send_raw_goaway(0, 0)
+                phase = "discard"
+                discard_deadline = now + _GOAWAY_GRACE_S
+                continue
 
             if timers:
                 due = [t for t in timers if t[0] <= now]
@@ -1001,6 +1105,8 @@ class H2TestServer:
             wake = [0.05]
             if close_at is not None:
                 wake.append(close_at - now)
+            if goaway_at is not None:
+                wake.append(goaway_at - now)
             if timers:
                 wake.append(min(t[0] for t in timers) - now)
             conn.settimeout(max(0.005, min(wake)))
@@ -1167,6 +1273,89 @@ class H2TestServer:
                         )
                     except h2.exceptions.H2Error:
                         pass
+
+            elif behavior == "edge_cases":
+                for sid in ended_streams:
+                    path = stream_paths.get(sid, "")
+                    ok_headers = [(":status", "200"), ("content-type", "application/grpc")]
+                    feature = _grpc_frame(_encode_feature("ok-conn-{}".format(idx)))
+                    try:
+                        if path.endswith("/HugeTrailers"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(
+                                sid,
+                                [("grpc-status", "0")] + [("x-big", "v" * 3000)] * 300,
+                                end_stream=True,
+                            )
+                        elif path.endswith("/RstNoErrorAfterHeaders"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.reset_stream(sid, error_code=ErrorCodes.NO_ERROR)
+                        elif path.endswith("/OkNoMessage"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/OkTwoMessages"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature + feature)
+                            h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/TwoMessagesNoTrailers"):
+                            # Two responses, then the stream stays open: no
+                            # trailers ever arrive.
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature + feature)
+                        elif path.endswith("/TwoMessagesThenError"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature + feature)
+                            h2conn.send_headers(
+                                sid,
+                                [("grpc-status", "9"), ("grpc-message", "two then error")],
+                                end_stream=True,
+                            )
+                        elif path.endswith("/BadBinInitial"):
+                            h2conn.send_headers(sid, ok_headers + [("x-init-bin", "AAE,!!")])
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(sid, [("grpc-status", "0")], end_stream=True)
+                        elif path.endswith("/BadBinTrailers"):
+                            h2conn.send_headers(sid, ok_headers)
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(
+                                sid, [("grpc-status", "0"), ("x-trace-bin", "AB")],
+                                end_stream=True,
+                            )
+                        elif path.endswith("/GoodBin"):
+                            h2conn.send_headers(sid, ok_headers + [("x-init-bin", "AAE")])
+                            h2conn.send_data(sid, feature)
+                            h2conn.send_headers(
+                                sid, [("grpc-status", "0"), ("x-multi-bin", "AAE, AAI=")],
+                                end_stream=True,
+                            )
+                        else:
+                            self._send_ok(h2conn, sid, idx)
+                    except h2.exceptions.H2Error:
+                        pass
+
+            elif behavior == "early_status_no_read":
+                if new_streams and phase == "h2":
+                    sid = new_streams[0]
+
+                    def early_status(sid=sid):
+                        try:
+                            h2conn.send_headers(
+                                sid,
+                                [
+                                    (":status", "200"),
+                                    ("content-type", "application/grpc"),
+                                    ("grpc-status", "3"),
+                                    ("grpc-message", "early reject"),
+                                ],
+                                end_stream=True,
+                            )
+                        except h2.exceptions.H2Error:
+                            pass
+
+                    timers.append((time.monotonic() + _EARLY_STATUS_DELAY_S, early_status))
+                    phase = "no_read"
+                    resume_at = time.monotonic() + _EARLY_STATUS_DELAY_S + _NO_READ_S
 
             elif behavior == "headers_then_blackhole":
                 for sid in new_streams:

@@ -342,6 +342,53 @@ TEST_SUITE("backoff") {
     CHECK(s.delay == milliseconds(1000));
   }
 
+  TEST_CASE("Backoff: OnConnectionLost after a stable READY period resets to initial") {
+    Backoff b(NoJitter(), 21);
+    const TimePoint t = Base();
+    for (int i = 0; i < 4; ++i) b.OnFailure(t);
+    REQUIRE(b.attempt() == 4);
+    b.OnReady(t);
+    b.OnConnectionLost(At(t, 60000));  // exactly the threshold counts as stable
+    CHECK(b.attempt() == 0);
+    CHECK(b.CurrentConnectTimeout() == milliseconds(20000));
+    // READY mark consumed: nothing left to reset.
+    CHECK_FALSE(b.CheckAndResetIfStable(At(t, 10 * 60 * 1000)));
+
+    const Backoff::Step s = b.OnFailure(At(t, 61000));
+    CHECK(b.attempt() == 1);
+    CHECK(s.delay == milliseconds(1000));
+  }
+
+  TEST_CASE("Backoff: OnConnectionLost before the threshold keeps growth and forgets READY") {
+    Backoff b(NoJitter(), 22);
+    const TimePoint t = Base();
+    for (int i = 0; i < 4; ++i) b.OnFailure(t);
+    REQUIRE(b.attempt() == 4);
+    b.OnReady(t);
+    b.OnConnectionLost(At(t, 59999));  // flap: READY for < threshold
+    CHECK(b.attempt() == 4);
+
+    // The forgotten READY timestamp must not count toward a later failure or
+    // stability check, even far in the future.
+    CHECK_FALSE(b.CheckAndResetIfStable(At(t, 10 * 60 * 1000)));
+    const Backoff::Step s = b.OnFailure(At(t, 10 * 60 * 1000));
+    CHECK(b.attempt() == 5);
+    CHECK(s.delay.count() == ExpectedBases(NoJitter(), 5).back());
+  }
+
+  TEST_CASE("Backoff: OnConnectionLost without OnReady is a no-op") {
+    Backoff b(NoJitter(), 23);
+    const TimePoint t = Base();
+    b.OnFailure(t);
+    b.OnFailure(t);
+    REQUIRE(b.attempt() == 2);
+    b.OnConnectionLost(At(t, 3600 * 1000));
+    CHECK(b.attempt() == 2);
+    const Backoff::Step s = b.OnFailure(At(t, 3600 * 1000));
+    CHECK(b.attempt() == 3);
+    CHECK(s.delay == milliseconds(2560));
+  }
+
   TEST_CASE("Backoff: CheckAndResetIfStable without OnReady is false") {
     Backoff b(NoJitter(), 15);
     CHECK_FALSE(b.CheckAndResetIfStable(Base()));
@@ -403,6 +450,40 @@ TEST_SUITE("backoff") {
     CHECK(s.delay == milliseconds(1000));
     s = b.OnFailure(t);
     CHECK(s.delay == milliseconds(1600));
+  }
+
+  TEST_CASE("Backoff: ResetAttempts clears attempts but keeps the READY mark") {
+    BackoffOptions o = NoJitter();
+    o.connect_timeout = milliseconds(500);  // below the grown backoff
+    Backoff b(o, 17);
+    const TimePoint t = Base();
+    for (int i = 0; i < 5; ++i) b.OnFailure(t);
+    REQUIRE(b.attempt() == 5);
+    REQUIRE(b.CurrentConnectTimeout() > milliseconds(1000));
+    b.OnReady(t);
+
+    b.ResetAttempts();
+    CHECK(b.attempt() == 0);
+    CHECK(b.CurrentConnectTimeout() == milliseconds(1000));  // max(500, initial)
+    // The live connection's READY period still counts toward stability.
+    CHECK_FALSE(b.CheckAndResetIfStable(At(t, 59999)));
+    CHECK(b.CheckAndResetIfStable(At(t, 60000)));
+
+    // Growth restarts at initial_backoff.
+    Backoff::Step s = b.OnFailure(t);
+    CHECK(b.attempt() == 1);
+    CHECK(s.delay == milliseconds(1000));
+    s = b.OnFailure(t);
+    CHECK(s.delay == milliseconds(1600));
+  }
+
+  TEST_CASE("Backoff: ResetAttempts without a READY mark never counts as stable") {
+    Backoff b(NoJitter(), 17);
+    const TimePoint t = Base();
+    b.OnFailure(t);
+    b.ResetAttempts();
+    CHECK(b.attempt() == 0);
+    CHECK_FALSE(b.CheckAndResetIfStable(At(t, 3600 * 1000)));
   }
 
   TEST_CASE("Backoff: negative durations are sanitized to safe non-negative values") {

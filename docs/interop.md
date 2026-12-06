@@ -1,9 +1,13 @@
 # egrpc interop subset (M8)
 
-egrpc ships an interop client, `egrpc_interop_client`, that runs the upstream
-gRPC interop cases egrpc supports against a real upstream server. It uses:
+egrpc ships an interop client, `egrpc_interop_client`, that runs **12
+selected/adapted** upstream gRPC interop cases against a real upstream server.
+"Selected" because only the cases within egrpc's scope are run (see the
+exclusions below); "adapted" because several upstream cases use bidi or
+client-streaming legs that egrpc replaces with server-streaming equivalents
+(marked in the table). It uses:
 
-- the upstream gRPC **v1.82.0** testing protos, copied verbatim into
+- the upstream gRPC **v1.85.4** testing protos, copied verbatim into
   `tests/interop/proto/src/proto/grpc/testing/{empty,messages,test}.proto`. The
   only edit is `option optimize_for = LITE_RUNTIME;`, which changes nothing on
   the wire;
@@ -43,11 +47,15 @@ when a case fails, and 2 on a usage error.
 | `empty_unary` | `EmptyCall` | Same as upstream. |
 | `large_unary` | `UnaryCall` | Same as upstream: 271828-byte request, 314159-byte `COMPRESSABLE` response. |
 | `server_streaming` | `StreamingOutputCall` | Same as upstream: response sizes 31415, 9, 2653, 58979. |
-| `status_code_and_message` | `UnaryCall` + `StreamingOutputCall` | Upstream uses `UnaryCall` + `FullDuplexCall`. egrpc has no bidi support, so `StreamingOutputCall` covers the streaming half. Both expect `UNKNOWN` / `"test status message"`. |
-| `custom_metadata` | `UnaryCall` | Upstream also runs a `FullDuplexCall` leg. egrpc checks the unary leg only: the initial echo plus the 6-byte `-bin` trailing echo. |
+| `status_code_and_message` | `UnaryCall` + `StreamingOutputCall` | Adapted. Upstream uses `UnaryCall` + `FullDuplexCall`. egrpc has no bidi support, so `StreamingOutputCall` covers the streaming half. Both expect `UNKNOWN` / `"test status message"`. |
+| `special_status_message` | `UnaryCall` | Same as upstream: requests code 2 with message `"\t\ntest with whitespace\r\nand Unicode BMP ☺ and non-BMP 😈\t\n"` and expects `UNKNOWN` with that exact message (exercises `grpc-message` percent-decoding of whitespace and multi-byte UTF-8). |
+| `custom_metadata` | `UnaryCall` | Adapted. Upstream also runs a `FullDuplexCall` leg. egrpc checks the unary leg only: the initial echo plus the 6-byte `-bin` trailing echo. |
 | `timeout_on_sleeping_server` | `StreamingOutputCall` | Adapted. Upstream uses bidi `FullDuplexCall`. egrpc sends a `response_parameters` entry with `interval_us = 10 s` so the server sleeps, then expects `DEADLINE_EXCEEDED`. The `ClientContext` deadline is 100 ms; the acceptance bound is a looser `< 5000 ms` wall-clock elapsed time to tolerate slow CI hosts. |
 | `cancel_after_begin` | `StreamingOutputCall` | Adapted. Upstream uses client-streaming `StreamingInputCall`. egrpc calls `TryCancel()` on a sleeping server-streaming call right after it starts, then expects `CANCELLED`. |
 | `unimplemented_method` | `UnimplementedCall` | Same as upstream: expects `UNIMPLEMENTED`. |
+| `unimplemented_service` | `UnimplementedService.UnimplementedCall` | Same as upstream: the server does not register `grpc.testing.UnimplementedService` (its stub comes from the same unmodified `test.grpc.pb.*`), so the call fails with `UNIMPLEMENTED`. |
+| `rpc_soak` | `UnaryCall` | Scaled down. Upstream runs `soak_iterations` sequential `large_unary` RPCs on one channel and fails when more than `soak_max_failures` iterations fail or exceed `soak_per_iteration_max_acceptable_latency_ms`. egrpc runs 10 iterations with `soak_max_failures = 0` and a 5000 ms per-iteration latency bound (upstream default 1000 ms; widened for sanitizer builds and slow CI hosts), printing each iteration's latency and a p50/p90/max summary (`SOAK rpc_soak ...` lines). |
+| `long_lived_channel` | `UnaryCall` | Scaled down. Upstream repeats `large_unary` on the same channel every 10 s over a long period. egrpc runs 5 iterations 200 ms apart; every iteration must succeed. |
 
 The `excluded_stubs` case shows that the generated client-streaming
 (`StreamingInputCall`) and bidi (`FullDuplexCall`) stubs compile against the
@@ -61,4 +69,4 @@ shim and return `UNIMPLEMENTED` (12) at runtime (design §2).
 | Bidirectional streaming | `ping_pong`, `empty_stream`, `cancel_after_first_response`, `half_duplex` | Permanently out of scope (design §2). |
 | Compression | `client_compressed_unary`, `client_compressed_streaming`, `server_compressed_unary`, `server_compressed_streaming` | egrpc only advertises `identity`. A compressed message fails the call with `INTERNAL`. |
 | OAuth / GCP auth | `compute_engine_creds`, `jwt_token_creds`, `oauth2_auth_token`, `per_rpc_creds`, `google_default_credentials`, `compute_engine_channel_credentials` | Call credentials and Google auth are not supported. v0.1 is TLS-only. |
-| Special / async / xDS | `cacheable_unary`, `channel_soak`, `rpc_soak`, `long_lived_channel`, `unimplemented_service`, `special_status_message`, `orca_per_rpc`, `orca_oob`, `pick_first_unary`, xDS / ALTS / load-balancer cases | These need GET/caching proxies, soak infrastructure, async APIs, ORCA, LB policies, or xDS, none of which are in scope. |
+| Special / async / xDS | `cacheable_unary`, `channel_soak`, `orca_per_rpc`, `orca_oob`, `pick_first_unary`, xDS / ALTS / load-balancer cases | These need GET/caching proxies, async APIs, ORCA, LB policies, or xDS, none of which are in scope. `channel_soak` (a fresh channel per iteration) is not adapted in v0.1; `rpc_soak` and `long_lived_channel` cover the single-channel soak. |

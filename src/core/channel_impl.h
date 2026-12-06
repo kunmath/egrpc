@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -82,6 +83,18 @@ struct ChannelOptions {
   // Prepended to the built-in user-agent (§5.1); upstream's
   // GRPC_ARG_PRIMARY_USER_AGENT maps here.
   std::string user_agent_prefix;
+  // Overrides the :authority header for every call (GRPC_ARG_DEFAULT_AUTHORITY);
+  // empty = host:port.
+  std::string default_authority;
+  // Set only when GRPC_SSL_TARGET_NAME_OVERRIDE_ARG is used: the name
+  // upstream's security connector was created for (default authority host,
+  // else the target host). A per-call :authority equal to it is admitted
+  // even if the certificate does not cover it (upstream SslCheckCallHost).
+  std::string ssl_override_target_name;
+  // Close the connection after this long with no calls (upstream
+  // GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS, default 30 min); the channel goes IDLE
+  // and reconnects on the next call. 0 disables.
+  std::chrono::milliseconds client_idle_timeout{30 * 60 * 1000};
   // EventThread stack size (§3); 0 = platform default.
   size_t event_thread_stack_size = 128 * 1024;
 };
@@ -127,7 +140,7 @@ class ChannelImpl {
                        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
                        uint64_t preallocated_id = 0,
                        std::shared_ptr<CallCompletion> prebound_completion = nullptr,
-                       bool wait_for_ready = false);
+                       bool wait_for_ready = false, std::string authority_override = {});
 
   // Blocking unary call, safe from any thread. Convenience wrapper over
   // StartCall(CallMode::kUnary, ...) + Wait().
@@ -171,6 +184,15 @@ class ChannelImpl {
   // Diagnostics/tests (§8/M6): snapshots written on the EventThread,
   // readable from any thread.
   ConnectivityState state() const { return state_snapshot_.load(std::memory_order_acquire); }
+  // Upstream Channel::GetState(true): starts connecting if IDLE. Any thread.
+  void RequestConnect();
+  // Upstream grpc::experimental::ChannelResetConnectionBackoff: resets the
+  // reconnect backoff and, if a reconnect is waiting on it, connects now.
+  // Any thread.
+  void ResetConnectionBackoff();
+  // Blocks until state() != last or `deadline` passes; returns true on a
+  // change. Any thread (must not be called on the EventThread).
+  bool WaitForStateChange(ConnectivityState last, std::chrono::steady_clock::time_point deadline);
   // Current keepalive_time (doubled on GOAWAY ENHANCE_YOUR_CALM/too_many_pings,
   // §5.2; applies from the next connection on).
   std::chrono::milliseconds effective_keepalive_time() const {
@@ -197,6 +219,7 @@ class ChannelImpl {
     std::optional<std::chrono::steady_clock::time_point> deadline;
     TimerId deadline_timer = 0;
     bool wait_for_ready = false;
+    std::string authority;  // empty = channel authority_
   };
 
   // --- Event-thread only ----------------------------------------------------
@@ -221,6 +244,11 @@ class ChannelImpl {
   void StartConnecting();
   void OnDnsResolved(uint64_t generation);
   void OnConnectProgress();
+  void HandleConnectStatus(TlsSocket::IoStatus st, size_t prev_remaining);
+  void WatchConnectingFd();
+  // Per-address slice of the attempt deadline (only while more resolved
+  // addresses remain): on expiry the socket skips to the next address.
+  void ArmAddressTimer();
   void StartSession();
   void OnSocketReady(short revents);
   void ProcessPendingIgnoredConsumes();
@@ -255,6 +283,8 @@ class ChannelImpl {
   void FlushOutput();
   void DrainSocket();
   void RearmKeepalive();
+  // Client idle timeout (options_.client_idle_timeout), armed while READY.
+  void ArmIdleTimer();
   // Recoverable transport failure (connect/DNS error or timeout, keepalive
   // death, socket error, GOAWAY replace): closes the transport, fails active
   // calls and fail-fast pending calls with kUnavailable(detail) (honoring
@@ -273,6 +303,9 @@ class ChannelImpl {
   const std::string host_;
   const uint16_t port_;
   const std::string authority_;  // host:port (§5.1)
+  // host:port as given (IPv6 bracketed): a call's peer() until it is
+  // submitted on a connection, like upstream's fallback to the target.
+  const std::string target_;
   const TlsConfig tls_;
   const ChannelOptions options_;
   const size_t effective_max_receive_message_size_;
@@ -316,6 +349,20 @@ class ChannelImpl {
   uint64_t next_dns_gen_ = 0;
   std::unique_ptr<TlsSocket> sock_;
   std::unique_ptr<Http2Session> h2_;
+  std::chrono::steady_clock::time_point attempt_started_{};
+  std::chrono::steady_clock::time_point attempt_deadline_{};
+  TimerId address_timer_ = 0;
+  TimerId idle_timer_ = 0;
+  std::chrono::steady_clock::time_point last_call_activity_{};
+  std::chrono::steady_clock::time_point ready_at_{};  // current connection's READY time
+  // Addresses of the current attempt (filtered, in try order) and the one
+  // that last completed a connection, tried first next time.
+  std::vector<ResolvedAddress> attempt_addresses_;
+  std::optional<ResolvedAddress> preferred_address_;
+  size_t connected_address_index_ = SIZE_MAX;
+  // A connection attempt failed and none has reached READY since: retries
+  // are published and admitted as TRANSIENT_FAILURE (gRFC A62).
+  bool sticky_tf_ = false;
   TimerId connect_timer_ = 0;
   TimerId keepalive_timer_ = 0;
   TimerId reconnect_timer_ = 0;
@@ -333,6 +380,9 @@ class ChannelImpl {
   bool goaway_received_ = false;
   bool pending_goaway_process_ = false;
   bool goaway_too_many_pings_applied_ = false;
+  // The current connection had at least one stream submitted on it; losing
+  // it then reconnects without backoff (§4.4).
+  bool connection_carried_call_ = false;
   int32_t goaway_last_stream_id_ = std::numeric_limits<int32_t>::max();
   std::string goaway_detail_;
   // keepalive_time for new sessions; doubled on ENHANCE_YOUR_CALM (§5.2).
@@ -358,6 +408,12 @@ class ChannelImpl {
   std::string last_failure_detail_;  // why the last attempt/connection failed
 
   std::atomic<ConnectivityState> state_snapshot_{ConnectivityState::kIdle};
+  // Signalled by SetState() for WaitForStateChange().
+  std::mutex state_mu_;
+  std::condition_variable state_cv_;
+  // Upstream-format address of the current READY connection (EventThread
+  // only); stamped into each call's CallCompletion at submission.
+  std::string peer_address_;
   std::atomic<int64_t> effective_keepalive_time_ms_{0};
   std::atomic<uint64_t> connect_attempts_{0};
 

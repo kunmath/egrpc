@@ -13,9 +13,8 @@ struct SslCredentialsOptions {
   // PEM root CA bundle the server certificate is verified against. Empty ⇒
   // the system default trust store.
   std::string pem_root_certs;
-  // Optional mTLS client identity (both or neither). NOTE: in-memory client
-  // identity is not plumbed into the transport yet — setting these yields
-  // an UNIMPLEMENTED-failing channel in v0.1.
+  // Optional mTLS client identity (both or neither): PEM private key and the
+  // PEM certificate chain (leaf first, then intermediates).
   std::string pem_private_key;
   std::string pem_cert_chain;
 };

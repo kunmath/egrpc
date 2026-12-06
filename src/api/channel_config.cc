@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include "api/channel_config_internal.h"
 #include "api/target_parse.h"
 #include "core/channel_impl.h"
 
@@ -27,6 +28,9 @@ ChannelConfig ChannelConfig::CellularProfile() {
   config.keepalive_time = std::chrono::seconds(60);
   config.keepalive_timeout = std::chrono::seconds(20);
   config.keepalive_permit_without_calls = true;
+  // The point of idle pings is a long-lived connection through NAT; the
+  // client idle timeout would close it anyway, so it is off here.
+  config.client_idle_timeout = std::chrono::milliseconds(0);
   return config;
 }
 
@@ -59,6 +63,9 @@ bool ChannelConfig::Validate(std::string* error) const {
     return Fail(error, "goaway_drain_timeout must be >= 0");
   }
   if (shutdown_timeout < milliseconds(0)) return Fail(error, "shutdown_timeout must be >= 0");
+  if (client_idle_timeout < milliseconds(0)) {
+    return Fail(error, "client_idle_timeout must be >= 0");
+  }
   const struct {
     milliseconds value;
     const char* message;
@@ -73,6 +80,7 @@ bool ChannelConfig::Validate(std::string* error) const {
        "ready_stability_threshold must be <= ChannelConfig::kMaxDuration"},
       {goaway_drain_timeout, "goaway_drain_timeout must be <= ChannelConfig::kMaxDuration"},
       {shutdown_timeout, "shutdown_timeout must be <= ChannelConfig::kMaxDuration"},
+      {client_idle_timeout, "client_idle_timeout must be <= ChannelConfig::kMaxDuration"},
   };
   for (const auto& d : durations) {
     if (d.value > kMaxDuration) return Fail(error, d.message);
@@ -88,6 +96,35 @@ bool ChannelConfig::Validate(std::string* error) const {
   }
   return true;
 }
+
+namespace internal {
+
+ChannelOptions ChannelOptionsFromConfig(const ChannelConfig& config) {
+  ChannelOptions options;
+  options.http2.max_concurrent_streams = config.max_concurrent_streams;
+  options.http2.keepalive_time = config.keepalive_time;
+  options.http2.keepalive_timeout = config.keepalive_timeout;
+  options.http2.keepalive_permit_without_calls = config.keepalive_permit_without_calls;
+  options.max_receive_message_size = config.max_receive_message_size;
+  options.max_send_message_size = config.max_send_message_size;
+  options.stream_window_slack = config.stream_window_slack;
+  options.max_queued_messages = config.max_queued_messages;
+  options.max_queued_bytes = config.max_queued_bytes;
+  options.connect_timeout = config.connect_timeout;
+  options.initial_reconnect_backoff = config.initial_reconnect_backoff;
+  options.reconnect_backoff_multiplier = config.reconnect_backoff_multiplier;
+  options.max_reconnect_backoff = config.max_reconnect_backoff;
+  options.reconnect_backoff_jitter = config.reconnect_backoff_jitter;
+  options.ready_stability_threshold = config.ready_stability_threshold;
+  options.goaway_drain_timeout = config.goaway_drain_timeout;
+  options.shutdown_timeout = config.shutdown_timeout;
+  options.client_idle_timeout = config.client_idle_timeout;
+  options.event_thread_stack_size = config.event_thread_stack_size;
+  options.user_agent_prefix = config.user_agent_prefix;
+  return options;
+}
+
+}  // namespace internal
 
 std::shared_ptr<grpc::Channel> CreateChannel(const std::string& target,
                                              const ChannelConfig& config) {
@@ -110,26 +147,7 @@ std::shared_ptr<grpc::Channel> CreateChannel(const std::string& target,
   tls.client_key_path = config.client_key_path;
   tls.insecure_skip_verify_for_testing_only = config.insecure_skip_verify_for_testing_only;
 
-  internal::ChannelOptions options;
-  options.http2.max_concurrent_streams = config.max_concurrent_streams;
-  options.http2.keepalive_time = config.keepalive_time;
-  options.http2.keepalive_timeout = config.keepalive_timeout;
-  options.http2.keepalive_permit_without_calls = config.keepalive_permit_without_calls;
-  options.max_receive_message_size = config.max_receive_message_size;
-  options.max_send_message_size = config.max_send_message_size;
-  options.stream_window_slack = config.stream_window_slack;
-  options.max_queued_messages = config.max_queued_messages;
-  options.max_queued_bytes = config.max_queued_bytes;
-  options.connect_timeout = config.connect_timeout;
-  options.initial_reconnect_backoff = config.initial_reconnect_backoff;
-  options.reconnect_backoff_multiplier = config.reconnect_backoff_multiplier;
-  options.max_reconnect_backoff = config.max_reconnect_backoff;
-  options.reconnect_backoff_jitter = config.reconnect_backoff_jitter;
-  options.ready_stability_threshold = config.ready_stability_threshold;
-  options.goaway_drain_timeout = config.goaway_drain_timeout;
-  options.shutdown_timeout = config.shutdown_timeout;
-  options.event_thread_stack_size = config.event_thread_stack_size;
-  options.user_agent_prefix = config.user_agent_prefix;
+  internal::ChannelOptions options = internal::ChannelOptionsFromConfig(config);
 
   return grpc::Channel::FromImpl(
       std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)));

@@ -22,7 +22,7 @@ class string_ref {
   const char* data() const { return data_; }
   size_t size() const { return length_; }
   size_t length() const { return length_; }
-  size_t max_size() const { return length_; }  // upstream v1.82 quirk, kept for parity
+  size_t max_size() const { return length_; }  // upstream quirk, kept for parity
   bool empty() const { return length_ == 0; }
 
   const char* begin() const { return data_; }
@@ -86,7 +86,10 @@ inline bool operator>(string_ref x, string_ref y) { return x.compare(y) > 0; }
 inline bool operator>=(string_ref x, string_ref y) { return x.compare(y) >= 0; }
 
 inline std::ostream& operator<<(std::ostream& out, const string_ref& string) {
-  return out << std::string(string.data(), string.size());
+  // A default-constructed string_ref has data() == nullptr; never build a
+  // std::string from it.
+  if (!string.empty()) out.write(string.data(), static_cast<std::streamsize>(string.size()));
+  return out;
 }
 
 }  // namespace grpc

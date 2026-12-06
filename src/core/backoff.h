@@ -46,6 +46,13 @@ class Backoff {
 
   void OnReady(TimePoint now);
   bool CheckAndResetIfStable(TimePoint now);
+  // An established connection ended (not an attempt failure): resets the
+  // backoff if it had been READY for ready_stability_threshold, and forgets
+  // the READY timestamp either way so it cannot count toward a later attempt.
+  void OnConnectionLost(TimePoint now);
+  // Forgets accumulated attempts (upstream ResetConnectionBackoff) but keeps
+  // the READY timestamp, so a live connection's stability still counts.
+  void ResetAttempts();
   Step OnFailure(TimePoint now);
   void Reset();
 

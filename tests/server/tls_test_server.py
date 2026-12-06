@@ -21,12 +21,16 @@ class TlsTestServer:
         keyfile: path to the server private key (PEM).
         alpn_protocols: list of ALPN protocol strings to advertise, or None to
             leave ALPN entirely unconfigured on the SSL context.
+        maximum_version: optional ``ssl.TLSVersion`` cap (e.g. TLSv1_2).
+        ciphers: optional OpenSSL TLS 1.2 cipher string for the server.
     """
 
-    def __init__(self, certfile, keyfile, alpn_protocols):
+    def __init__(self, certfile, keyfile, alpn_protocols, maximum_version=None, ciphers=None):
         self._certfile = certfile
         self._keyfile = keyfile
         self._alpn_protocols = alpn_protocols
+        self._maximum_version = maximum_version
+        self._ciphers = ciphers
         self._listener = None
         self._thread = None
         self._stop = threading.Event()
@@ -37,6 +41,10 @@ class TlsTestServer:
         ctx.load_cert_chain(certfile=self._certfile, keyfile=self._keyfile)
         if self._alpn_protocols is not None:
             ctx.set_alpn_protocols(self._alpn_protocols)
+        if self._maximum_version is not None:
+            ctx.maximum_version = self._maximum_version
+        if self._ciphers is not None:
+            ctx.set_ciphers(self._ciphers)
         return ctx
 
     def start(self):

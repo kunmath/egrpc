@@ -347,6 +347,9 @@ def test_channel_config_mtls_and_cellular_profile(sub_bin, mtls_certs):
 def test_log_sink_captures_enhance_your_calm(sub_bin, certs):
     with H2TestServer(certs.cert, certs.key, mode="goaway_too_many_pings_then_ok") as srv:
         r, kv, msg = _run(sub_bin, srv.port, certs.cert, "--mode", "keepalive_log",
+                          # The cellular profile opts in to idle pings
+                          # (keepalive_permit_without_calls; default is off).
+                          "--cellular",
                           "--capture-logs", "--keepalive-time-ms", "250",
                           "--keepalive-timeout-ms", "600",
                           "--initial-backoff-ms", "150", "--max-backoff-ms", "500",

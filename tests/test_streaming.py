@@ -472,7 +472,7 @@ def test_no_settings_hits_connect_timeout(probe_bin, certs):
         kv = _parse_kv_lines(result.stdout)
         assert int(kv["STATUS"]) == 14, _fail_msg(result)
         assert "SETTINGS" in kv["MESSAGE"], _fail_msg(result)
-        assert 200 <= int(kv["ELAPSED_MS"]) < 2000, _fail_msg(result)
+        assert 700 <= int(kv["ELAPSED_MS"]) < 2500, _fail_msg(result)
 
 
 def test_next_message_size_is_nonblocking_on_stalled_stream(shim_bin, certs):

@@ -51,7 +51,51 @@ bool IsReservedMetadataKey(const std::string& key) {
   return false;
 }
 
+bool IsLegalKeyChar(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' || c == '.' || c == '-';
+}
+
+bool IsConnectionSpecificHeader(const std::string& key) {
+  static constexpr const char* kHopByHop[] = {"connection", "keep-alive", "proxy-connection",
+                                              "transfer-encoding", "upgrade"};
+  for (const char* h : kHopByHop) {
+    if (key == h) return true;
+  }
+  return false;
+}
+
 }  // namespace
+
+bool ValidateOutgoingMetadata(const Http2Session::HeaderList& metadata, std::string* error) {
+  for (const auto& kv : metadata) {
+    const std::string key = AsciiLower(kv.first);
+    // Reserved keys are dropped by BuildRequestHeaders, not rejected.
+    if (IsReservedMetadataKey(key)) continue;
+    if (key.empty()) {
+      *error = "metadata key is empty";
+      return false;
+    }
+    for (char c : key) {
+      if (!IsLegalKeyChar(c)) {
+        *error = "metadata key \"" + key + "\" contains an illegal character";
+        return false;
+      }
+    }
+    if (IsConnectionSpecificHeader(key)) {
+      *error = "metadata key \"" + key + "\" is a connection-specific HTTP/2 header";
+      return false;
+    }
+    if (IsBinKey(key)) continue;
+    for (char c : kv.second) {
+      const auto u = static_cast<unsigned char>(c);
+      if (u < 0x20 || u > 0x7E) {
+        *error = "metadata value for key \"" + key + "\" contains a non-printable character";
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 Http2Session::HeaderList BuildRequestHeaders(const std::string& authority,
                                              const std::string& method_path,
@@ -198,6 +242,12 @@ void CallState::OnSubmitted(int32_t stream_id) {
 
 void CallState::OnResponseHeaders(Http2Session::HeaderList headers, bool end_stream) {
   if (state_ == State::kClosed) return;
+  for (const auto& h : headers) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
   state_ = State::kOpen;
   saw_initial_headers_ = true;
 
@@ -289,6 +339,12 @@ void CallState::FinalizeDiscarding() {
 
 void CallState::OnTrailers(Http2Session::HeaderList trailers) {
   if (state_ == State::kClosed) return;
+  for (const auto& h : trailers) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
   for (auto& h : trailers) {
     if (!h.first.empty() && h.first[0] == ':') continue;
     if (h.first == "grpc-status") {
@@ -301,6 +357,22 @@ void CallState::OnTrailers(Http2Session::HeaderList trailers) {
     }
     trailing_metadata_.emplace_back(std::move(h));
   }
+}
+
+void CallState::OnMalformedBinaryMetadata(const std::string& key) {
+  if (state_ == State::kClosed) return;
+  if (!TryPreemptTerminal()) {
+    FailLocal(StatusCode::kInternal, "illegal base64 encoding in metadata \"" + key + "\"");
+  }
+  if (hooks_.on_protocol_error) hooks_.on_protocol_error();
+}
+
+void CallState::OnMetadataTooLarge() {
+  if (state_ == State::kClosed) return;
+  if (!TryPreemptTerminal()) {
+    FailLocal(StatusCode::kResourceExhausted, "received metadata size exceeds limit");
+  }
+  if (hooks_.on_protocol_error) hooks_.on_protocol_error();
 }
 
 void CallState::OnClose(uint32_t http2_error_code) {
@@ -370,13 +442,15 @@ void CallState::FinalizeAndClose(uint32_t http2_error_code, bool discard_queued)
           result.message = "stream ended mid-message (truncated gRPC frame)";
           result.origin = StatusOrigin::kLocal;
         } else if (mode_ == CallMode::kUnary) {
-          // OK unary calls must deliver exactly one complete response message.
+          // OK unary calls must deliver exactly one complete response message;
+          // a cardinality violation is UNIMPLEMENTED on the client, matching
+          // upstream client_unary_call.h and statuscodes.md.
           if (response_count_ == 0) {
-            result.code = StatusCode::kInternal;
-            result.message = "unary call completed with OK status but no response message";
+            result.code = StatusCode::kUnimplemented;
+            result.message = "No message returned for unary request";
             result.origin = StatusOrigin::kLocal;
           } else if (response_count_ > 1) {
-            result.code = StatusCode::kInternal;
+            result.code = StatusCode::kUnimplemented;
             result.message = "unary call received more than one response message";
             result.origin = StatusOrigin::kLocal;
           } else {
@@ -392,10 +466,17 @@ void CallState::FinalizeAndClose(uint32_t http2_error_code, bool discard_queued)
     result.code = HttpStatusToGrpcCode(http_status_);
     result.message = "unexpected HTTP status " + std::to_string(http_status_);
   } else if (saw_initial_headers_ && !IsGrpcContentType(content_type_)) {
-    result.code = StatusCode::kInternal;
+    // http-grpc-status-mapping.md: no grpc-status and a non-gRPC
+    // content-type falls back to the HTTP status mapping, where 200 → UNKNOWN.
+    result.code = StatusCode::kUnknown;
     result.message = "unexpected content-type \"" + content_type_ + "\"";
-  } else if (http2_error_code != 0) {
+  } else if (http2_error_code != 0 || peer_reset_) {
     switch (http2_error_code) {
+      case 0:
+        // PROTOCOL-HTTP2.md: RST_STREAM(NO_ERROR) without a status is INTERNAL.
+        result.code = StatusCode::kInternal;
+        result.message = "stream reset by server (RST_STREAM NO_ERROR) without grpc-status";
+        break;
       case kHttp2RefusedStream:
         result.code = StatusCode::kUnavailable;
         result.message = "stream refused by server (REFUSED_STREAM)";

@@ -44,6 +44,8 @@ struct ProbeArgs {
   int keepalive_timeout_ms = 2000;
   int run_ms = 5000;
   int connect_timeout_ms = 10000;
+  // The probe opens no streams, so idle pings need an explicit opt-in.
+  bool permit_without_calls = false;
 };
 
 // All fields owned by the event thread after the initial Post (design §3);
@@ -157,6 +159,7 @@ void StartSession(Ctx& c) {
   Http2SessionOptions options;
   options.keepalive_time = milliseconds(c.args.keepalive_time_ms);
   options.keepalive_timeout = milliseconds(c.args.keepalive_timeout_ms);
+  options.keepalive_permit_without_calls = c.args.permit_without_calls;
 
   Http2Session::Hooks hooks;
   hooks.on_remote_settings = [] { std::printf("REMOTE_SETTINGS\n"); };
@@ -221,7 +224,8 @@ void StartConnect(Ctx& c) {
 int Usage(const char* argv0) {
   std::fprintf(stderr,
                "usage: %s --host H --port P [--ca FILE] [--insecure] [--keepalive-time-ms N]\n"
-               "          [--keepalive-timeout-ms N] [--run-ms N] [--connect-timeout-ms N]\n",
+               "          [--keepalive-timeout-ms N] [--run-ms N] [--connect-timeout-ms N]\n"
+               "          [--permit-without-calls]\n",
                argv0);
   return 2;
 }
@@ -239,6 +243,8 @@ int main(int argc, char** argv) {
     const char* v = nullptr;
     if (flag == "--insecure") {
       ctx.args.tls.insecure_skip_verify_for_testing_only = true;
+    } else if (flag == "--permit-without-calls") {
+      ctx.args.permit_without_calls = true;
     } else if ((v = next()) == nullptr) {
       return Usage(argv[0]);
     } else if (flag == "--host") {

@@ -66,7 +66,9 @@ bool ParseGrpcStatus(const std::string& value, StatusCode* code) {
     if (c < '0' || c > '9') return false;
     n = n * 10 + (c - '0');
   }
-  *code = (n <= 16) ? static_cast<StatusCode>(n) : StatusCode::kUnknown;
+  // Out-of-range codes pass through like upstream; only values that do not
+  // fit an int collapse to UNKNOWN.
+  *code = (n <= INT32_MAX) ? static_cast<StatusCode>(n) : StatusCode::kUnknown;
   return true;
 }
 
@@ -236,7 +238,9 @@ std::string Base64Encode(const std::string& in) {
 }
 
 bool Base64Decode(const std::string& in, std::string* out) {
-  // Accept padded and unpadded input: strip up to two trailing '='.
+  // Accept padded and unpadded input: strip up to two trailing '='. Padded
+  // input must be a whole number of 4-char quanta and the padding must
+  // exactly complete the final quantum ("AA==", "AAA="; not "AA=", "AAAA=").
   size_t len = in.size();
   int pad = 0;
   while (len > 0 && pad < 2 && in[len - 1] == '=') {
@@ -244,6 +248,9 @@ bool Base64Decode(const std::string& in, std::string* out) {
     ++pad;
   }
   if (len % 4 == 1) return false;  // impossible base64 length
+  if (pad > 0 && (in.size() % 4 != 0 || static_cast<int>((4 - len % 4) % 4) != pad)) {
+    return false;
+  }
 
   out->clear();
   out->reserve(len / 4 * 3 + 2);
@@ -259,7 +266,26 @@ bool Base64Decode(const std::string& in, std::string* out) {
       out->push_back(static_cast<char>((acc >> bits) & 0xff));
     }
   }
+  // The leftover bits of a partial final quantum must be zero ("AB" is
+  // not canonical base64; upstream rejects it).
+  if (bits > 0 && (acc & ((1u << bits) - 1)) != 0) return false;
   return true;
+}
+
+bool IsValidBinHeaderValue(const std::string& value) {
+  size_t start = 0;
+  std::string scratch;
+  for (;;) {
+    const size_t comma = value.find(',', start);
+    const size_t end = comma == std::string::npos ? value.size() : comma;
+    size_t b = start;
+    size_t e = end;
+    while (b < e && (value[b] == ' ' || value[b] == '\t')) ++b;
+    while (e > b && (value[e - 1] == ' ' || value[e - 1] == '\t')) --e;
+    if (!Base64Decode(value.substr(b, e - b), &scratch)) return false;
+    if (comma == std::string::npos) return true;
+    start = comma + 1;
+  }
 }
 
 }  // namespace internal

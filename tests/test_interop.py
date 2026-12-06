@@ -1,9 +1,10 @@
 """M8 acceptance (design §8): upstream gRPC interop subset.
 
-``egrpc_interop_client`` — built from the vendored gRPC v1.82.0 testing protos
+``egrpc_interop_client`` — built from the vendored gRPC v1.85.4 testing protos
 and UNMODIFIED grpc_cpp_plugin output over egrpc's grpcpp shim — runs the
-in-scope upstream interop cases against a real grpcio ``TestService`` that
-mirrors upstream ``tests/interop/service.py``. See docs/interop.md.
+selected/adapted in-scope upstream interop cases against a real grpcio
+``TestService`` that mirrors upstream ``tests/interop/service.py``. See
+docs/interop.md.
 """
 
 import os
@@ -22,10 +23,14 @@ _CASES = (
     "large_unary",
     "server_streaming",
     "status_code_and_message",
+    "special_status_message",
     "custom_metadata",
     "timeout_on_sleeping_server",
     "cancel_after_begin",
     "unimplemented_method",
+    "unimplemented_service",
+    "rpc_soak",
+    "long_lived_channel",
 )
 
 # Sanitizer builds (EGRPC_BUILD_DIR=build-asan/-tsan): UBSan recovers by

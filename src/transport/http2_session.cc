@@ -46,6 +46,12 @@ struct Http2Session::Impl {
         if (stream == nullptr) break;
         HeaderList headers = std::move(stream->pending_headers);
         stream->pending_headers.clear();
+        stream->pending_header_bytes = 0;
+        if (stream->header_overflow) {
+          stream->header_overflow = false;
+          if (stream->hooks.on_metadata_too_large) stream->hooks.on_metadata_too_large();
+          break;
+        }
         const bool end_stream = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
         // Informational 1xx responses arrive as HCAT_RESPONSE; nghttp2 then
         // delivers the final response (e.g. 200) as HCAT_HEADERS. Ignore 1xx
@@ -71,6 +77,13 @@ struct Http2Session::Impl {
         }
         if (end_stream && stream->hooks.on_response_end_stream) {
           stream->hooks.on_response_end_stream();
+        }
+        break;
+      }
+      case NGHTTP2_RST_STREAM: {
+        Stream* stream = FindStream(self, frame->hd.stream_id);
+        if (stream != nullptr && stream->hooks.on_peer_reset) {
+          stream->hooks.on_peer_reset(frame->rst_stream.error_code);
         }
         break;
       }
@@ -115,7 +128,15 @@ struct Http2Session::Impl {
     auto* self = static_cast<Http2Session*>(user_data);
     if (frame->hd.type != NGHTTP2_HEADERS) return 0;
     Stream* stream = FindStream(self, frame->hd.stream_id);
-    if (stream == nullptr) return 0;
+    if (stream == nullptr || stream->header_overflow) return 0;
+    stream->pending_header_bytes += namelen + valuelen + 32;
+    if (stream->pending_header_bytes > self->options_.max_header_list_size) {
+      // Keep decoding (HPACK state must stay in sync) but retain nothing more.
+      stream->header_overflow = true;
+      stream->pending_headers.clear();
+      stream->pending_headers.shrink_to_fit();
+      return 0;
+    }
     stream->pending_headers.emplace_back(
         std::string(reinterpret_cast<const char*>(name), namelen),
         std::string(reinterpret_cast<const char*>(value), valuelen));
@@ -214,6 +235,7 @@ Http2Session::Http2Session(const Http2SessionOptions& options, Hooks hooks, Time
       {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, options_.max_concurrent_streams},
       {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, options_.initial_window_size},
       {NGHTTP2_SETTINGS_ENABLE_PUSH, 0},
+      {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, options_.max_header_list_size},
   };
   const int settings_rc =
       nghttp2_submit_settings(session_, NGHTTP2_FLAG_NONE, iv, sizeof(iv) / sizeof(iv[0]));
@@ -251,7 +273,11 @@ bool Http2Session::ReceiveBytes(TimePoint now, const uint8_t* data, size_t len) 
   if (session_ == nullptr) return false;
   // A read is a read even if it turns out malformed — keepalive liveness is
   // measured at the transport level, so bump the clock before feeding nghttp2.
-  if (len > 0) last_read_ = now;
+  // Any read also satisfies an outstanding keepalive PING.
+  if (len > 0) {
+    last_read_ = now;
+    ping_outstanding_ = false;
+  }
   const ssize_t rc = nghttp2_session_mem_recv(session_, data, len);
   if (rc < 0) {
     error_ = std::string("nghttp2 receive error: ") + nghttp2_strerror(static_cast<int>(rc));
@@ -426,11 +452,20 @@ bool Http2Session::IsStreamLocalOpen(int32_t stream_id) const {
                                                 stream_id) == 0;
 }
 
+void Http2Session::OnCallsStarting(TimePoint now) {
+  if (active_streams_ == 0 && !options_.keepalive_permit_without_calls && !ping_outstanding_) {
+    last_read_ = std::max(last_read_, now);
+  }
+}
+
 std::optional<Http2Session::TimePoint> Http2Session::NextKeepaliveDeadline(
     TimePoint /*now*/) const {
   if (session_ == nullptr) return std::nullopt;
-  if (!options_.keepalive_permit_without_calls && active_streams_ == 0) return std::nullopt;
+  // A PING already in flight keeps its watchdog even if the last stream
+  // just ended (upstream behavior): a peer that died mid-call is detected
+  // while idle rather than by the next call.
   if (ping_outstanding_) return ping_sent_ + options_.keepalive_timeout;
+  if (!options_.keepalive_permit_without_calls && active_streams_ == 0) return std::nullopt;
   return last_read_ + options_.keepalive_time;
 }
 

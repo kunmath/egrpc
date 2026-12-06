@@ -1638,6 +1638,7 @@ class ResponseParameters final :
 
   enum : int {
     kCompressedFieldNumber = 3,
+    kFillPeerSocketAddressFieldNumber = 4,
     kSizeFieldNumber = 1,
     kIntervalUsFieldNumber = 2,
   };
@@ -1658,6 +1659,24 @@ class ResponseParameters final :
   void unsafe_arena_set_allocated_compressed(
       ::grpc::testing::BoolValue* compressed);
   ::grpc::testing::BoolValue* unsafe_arena_release_compressed();
+
+  // .grpc.testing.BoolValue fill_peer_socket_address = 4;
+  bool has_fill_peer_socket_address() const;
+  private:
+  bool _internal_has_fill_peer_socket_address() const;
+  public:
+  void clear_fill_peer_socket_address();
+  const ::grpc::testing::BoolValue& fill_peer_socket_address() const;
+  PROTOBUF_NODISCARD ::grpc::testing::BoolValue* release_fill_peer_socket_address();
+  ::grpc::testing::BoolValue* mutable_fill_peer_socket_address();
+  void set_allocated_fill_peer_socket_address(::grpc::testing::BoolValue* fill_peer_socket_address);
+  private:
+  const ::grpc::testing::BoolValue& _internal_fill_peer_socket_address() const;
+  ::grpc::testing::BoolValue* _internal_mutable_fill_peer_socket_address();
+  public:
+  void unsafe_arena_set_allocated_fill_peer_socket_address(
+      ::grpc::testing::BoolValue* fill_peer_socket_address);
+  ::grpc::testing::BoolValue* unsafe_arena_release_fill_peer_socket_address();
 
   // int32 size = 1;
   void clear_size();
@@ -1686,6 +1705,7 @@ class ResponseParameters final :
   typedef void DestructorSkippable_;
   struct Impl_ {
     ::grpc::testing::BoolValue* compressed_;
+    ::grpc::testing::BoolValue* fill_peer_socket_address_;
     int32_t size_;
     int32_t interval_us_;
     mutable ::PROTOBUF_NAMESPACE_ID::internal::CachedSize _cached_size_;
@@ -2008,8 +2028,23 @@ class StreamingOutputCallResponse final :
   // accessors -------------------------------------------------------
 
   enum : int {
+    kPeerSocketAddressFieldNumber = 2,
     kPayloadFieldNumber = 1,
   };
+  // string peer_socket_address = 2;
+  void clear_peer_socket_address();
+  const std::string& peer_socket_address() const;
+  template <typename ArgT0 = const std::string&, typename... ArgT>
+  void set_peer_socket_address(ArgT0&& arg0, ArgT... args);
+  std::string* mutable_peer_socket_address();
+  PROTOBUF_NODISCARD std::string* release_peer_socket_address();
+  void set_allocated_peer_socket_address(std::string* peer_socket_address);
+  private:
+  const std::string& _internal_peer_socket_address() const;
+  inline PROTOBUF_ALWAYS_INLINE void _internal_set_peer_socket_address(const std::string& value);
+  std::string* _internal_mutable_peer_socket_address();
+  public:
+
   // .grpc.testing.Payload payload = 1;
   bool has_payload() const;
   private:
@@ -2036,6 +2071,7 @@ class StreamingOutputCallResponse final :
   typedef void InternalArenaConstructable_;
   typedef void DestructorSkippable_;
   struct Impl_ {
+    ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr peer_socket_address_;
     ::grpc::testing::Payload* payload_;
     mutable ::PROTOBUF_NAMESPACE_ID::internal::CachedSize _cached_size_;
   };
@@ -6720,6 +6756,96 @@ inline void ResponseParameters::set_allocated_compressed(::grpc::testing::BoolVa
   // @@protoc_insertion_point(field_set_allocated:grpc.testing.ResponseParameters.compressed)
 }
 
+// .grpc.testing.BoolValue fill_peer_socket_address = 4;
+inline bool ResponseParameters::_internal_has_fill_peer_socket_address() const {
+  return this != internal_default_instance() && _impl_.fill_peer_socket_address_ != nullptr;
+}
+inline bool ResponseParameters::has_fill_peer_socket_address() const {
+  return _internal_has_fill_peer_socket_address();
+}
+inline void ResponseParameters::clear_fill_peer_socket_address() {
+  if (GetArenaForAllocation() == nullptr && _impl_.fill_peer_socket_address_ != nullptr) {
+    delete _impl_.fill_peer_socket_address_;
+  }
+  _impl_.fill_peer_socket_address_ = nullptr;
+}
+inline const ::grpc::testing::BoolValue& ResponseParameters::_internal_fill_peer_socket_address() const {
+  const ::grpc::testing::BoolValue* p = _impl_.fill_peer_socket_address_;
+  return p != nullptr ? *p : reinterpret_cast<const ::grpc::testing::BoolValue&>(
+      ::grpc::testing::_BoolValue_default_instance_);
+}
+inline const ::grpc::testing::BoolValue& ResponseParameters::fill_peer_socket_address() const {
+  // @@protoc_insertion_point(field_get:grpc.testing.ResponseParameters.fill_peer_socket_address)
+  return _internal_fill_peer_socket_address();
+}
+inline void ResponseParameters::unsafe_arena_set_allocated_fill_peer_socket_address(
+    ::grpc::testing::BoolValue* fill_peer_socket_address) {
+  if (GetArenaForAllocation() == nullptr) {
+    delete reinterpret_cast<::PROTOBUF_NAMESPACE_ID::MessageLite*>(_impl_.fill_peer_socket_address_);
+  }
+  _impl_.fill_peer_socket_address_ = fill_peer_socket_address;
+  if (fill_peer_socket_address) {
+    
+  } else {
+    
+  }
+  // @@protoc_insertion_point(field_unsafe_arena_set_allocated:grpc.testing.ResponseParameters.fill_peer_socket_address)
+}
+inline ::grpc::testing::BoolValue* ResponseParameters::release_fill_peer_socket_address() {
+  
+  ::grpc::testing::BoolValue* temp = _impl_.fill_peer_socket_address_;
+  _impl_.fill_peer_socket_address_ = nullptr;
+#ifdef PROTOBUF_FORCE_COPY_IN_RELEASE
+  auto* old =  reinterpret_cast<::PROTOBUF_NAMESPACE_ID::MessageLite*>(temp);
+  temp = ::PROTOBUF_NAMESPACE_ID::internal::DuplicateIfNonNull(temp);
+  if (GetArenaForAllocation() == nullptr) { delete old; }
+#else  // PROTOBUF_FORCE_COPY_IN_RELEASE
+  if (GetArenaForAllocation() != nullptr) {
+    temp = ::PROTOBUF_NAMESPACE_ID::internal::DuplicateIfNonNull(temp);
+  }
+#endif  // !PROTOBUF_FORCE_COPY_IN_RELEASE
+  return temp;
+}
+inline ::grpc::testing::BoolValue* ResponseParameters::unsafe_arena_release_fill_peer_socket_address() {
+  // @@protoc_insertion_point(field_release:grpc.testing.ResponseParameters.fill_peer_socket_address)
+  
+  ::grpc::testing::BoolValue* temp = _impl_.fill_peer_socket_address_;
+  _impl_.fill_peer_socket_address_ = nullptr;
+  return temp;
+}
+inline ::grpc::testing::BoolValue* ResponseParameters::_internal_mutable_fill_peer_socket_address() {
+  
+  if (_impl_.fill_peer_socket_address_ == nullptr) {
+    auto* p = CreateMaybeMessage<::grpc::testing::BoolValue>(GetArenaForAllocation());
+    _impl_.fill_peer_socket_address_ = p;
+  }
+  return _impl_.fill_peer_socket_address_;
+}
+inline ::grpc::testing::BoolValue* ResponseParameters::mutable_fill_peer_socket_address() {
+  ::grpc::testing::BoolValue* _msg = _internal_mutable_fill_peer_socket_address();
+  // @@protoc_insertion_point(field_mutable:grpc.testing.ResponseParameters.fill_peer_socket_address)
+  return _msg;
+}
+inline void ResponseParameters::set_allocated_fill_peer_socket_address(::grpc::testing::BoolValue* fill_peer_socket_address) {
+  ::PROTOBUF_NAMESPACE_ID::Arena* message_arena = GetArenaForAllocation();
+  if (message_arena == nullptr) {
+    delete _impl_.fill_peer_socket_address_;
+  }
+  if (fill_peer_socket_address) {
+    ::PROTOBUF_NAMESPACE_ID::Arena* submessage_arena =
+        ::PROTOBUF_NAMESPACE_ID::Arena::InternalGetOwningArena(fill_peer_socket_address);
+    if (message_arena != submessage_arena) {
+      fill_peer_socket_address = ::PROTOBUF_NAMESPACE_ID::internal::GetOwnedMessage(
+          message_arena, fill_peer_socket_address, submessage_arena);
+    }
+    
+  } else {
+    
+  }
+  _impl_.fill_peer_socket_address_ = fill_peer_socket_address;
+  // @@protoc_insertion_point(field_set_allocated:grpc.testing.ResponseParameters.fill_peer_socket_address)
+}
+
 // -------------------------------------------------------------------
 
 // StreamingOutputCallRequest
@@ -7146,6 +7272,56 @@ inline void StreamingOutputCallResponse::set_allocated_payload(::grpc::testing::
   }
   _impl_.payload_ = payload;
   // @@protoc_insertion_point(field_set_allocated:grpc.testing.StreamingOutputCallResponse.payload)
+}
+
+// string peer_socket_address = 2;
+inline void StreamingOutputCallResponse::clear_peer_socket_address() {
+  _impl_.peer_socket_address_.ClearToEmpty();
+}
+inline const std::string& StreamingOutputCallResponse::peer_socket_address() const {
+  // @@protoc_insertion_point(field_get:grpc.testing.StreamingOutputCallResponse.peer_socket_address)
+  return _internal_peer_socket_address();
+}
+template <typename ArgT0, typename... ArgT>
+inline PROTOBUF_ALWAYS_INLINE
+void StreamingOutputCallResponse::set_peer_socket_address(ArgT0&& arg0, ArgT... args) {
+ 
+ _impl_.peer_socket_address_.Set(static_cast<ArgT0 &&>(arg0), args..., GetArenaForAllocation());
+  // @@protoc_insertion_point(field_set:grpc.testing.StreamingOutputCallResponse.peer_socket_address)
+}
+inline std::string* StreamingOutputCallResponse::mutable_peer_socket_address() {
+  std::string* _s = _internal_mutable_peer_socket_address();
+  // @@protoc_insertion_point(field_mutable:grpc.testing.StreamingOutputCallResponse.peer_socket_address)
+  return _s;
+}
+inline const std::string& StreamingOutputCallResponse::_internal_peer_socket_address() const {
+  return _impl_.peer_socket_address_.Get();
+}
+inline void StreamingOutputCallResponse::_internal_set_peer_socket_address(const std::string& value) {
+  
+  _impl_.peer_socket_address_.Set(value, GetArenaForAllocation());
+}
+inline std::string* StreamingOutputCallResponse::_internal_mutable_peer_socket_address() {
+  
+  return _impl_.peer_socket_address_.Mutable(GetArenaForAllocation());
+}
+inline std::string* StreamingOutputCallResponse::release_peer_socket_address() {
+  // @@protoc_insertion_point(field_release:grpc.testing.StreamingOutputCallResponse.peer_socket_address)
+  return _impl_.peer_socket_address_.Release();
+}
+inline void StreamingOutputCallResponse::set_allocated_peer_socket_address(std::string* peer_socket_address) {
+  if (peer_socket_address != nullptr) {
+    
+  } else {
+    
+  }
+  _impl_.peer_socket_address_.SetAllocated(peer_socket_address, GetArenaForAllocation());
+#ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  if (_impl_.peer_socket_address_.IsDefault()) {
+    _impl_.peer_socket_address_.Set("", GetArenaForAllocation());
+  }
+#endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  // @@protoc_insertion_point(field_set_allocated:grpc.testing.StreamingOutputCallResponse.peer_socket_address)
 }
 
 // -------------------------------------------------------------------

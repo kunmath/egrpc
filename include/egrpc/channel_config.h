@@ -37,7 +37,10 @@ struct ChannelConfig {
   uint32_t max_concurrent_streams = 8;
   std::chrono::milliseconds keepalive_time{300000};
   std::chrono::milliseconds keepalive_timeout{20000};
-  bool keepalive_permit_without_calls = true;
+  // Off by default, like upstream clients: a default upstream server permits
+  // pings without active calls only every 2 h and answers more frequent ones
+  // with GOAWAY(too_many_pings). Enable only if the server opts in (§5.2).
+  bool keepalive_permit_without_calls = false;
 
   // --- Backoff & timeouts (§4.2, §5.3, §5.7) -------------------------------
   // Per-attempt connect deadline (unified with gRPC's MIN_CONNECT_TIMEOUT).
@@ -47,11 +50,17 @@ struct ChannelConfig {
   std::chrono::milliseconds max_reconnect_backoff{120000};
   double reconnect_backoff_jitter = 0.2;
   // Backoff resets only after a connection has held READY this long.
+  // Also caps the anti-flap window: a connection lost without carrying a call
+  // within min(this, 1 s) of READY counts as a failed attempt.
   std::chrono::milliseconds ready_stability_threshold{60000};
   // Bound on draining streams after GOAWAY before the connection is replaced.
   std::chrono::milliseconds goaway_drain_timeout{5000};
   // Total budget for channel shutdown.
   std::chrono::milliseconds shutdown_timeout{5000};
+  // Close the connection (GOAWAY) after this long with no calls; the channel
+  // goes IDLE and reconnects on the next call (upstream
+  // GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS). 0 disables.
+  std::chrono::milliseconds client_idle_timeout{30 * 60 * 1000};
 
   // --- Message & queue bounds (§4.3, §5.4) ---------------------------------
   size_t max_receive_message_size = 4 * 1024 * 1024;
@@ -69,8 +78,9 @@ struct ChannelConfig {
   std::string user_agent_prefix;
 
   // Named profile for cellular links (§5.2): keepalive_time = 60 s,
-  // keepalive_timeout = 20 s, keepalive_permit_without_calls = true; every
-  // other field keeps its default.
+  // keepalive_timeout = 20 s, keepalive_permit_without_calls = true,
+  // client_idle_timeout = 0 (disabled: the idle pings exist to keep the
+  // connection up); every other field keeps its default.
   //
   // Server-side requirements: the upstream gRPC server must be configured
   // with GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS <= 60000 and

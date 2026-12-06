@@ -8,7 +8,9 @@
 
 namespace grpc {
 
-enum StatusCode {
+// Fixed underlying type: out-of-range codes from the wire (> 16) pass through
+// like upstream without the cast being UB.
+enum StatusCode : int {
   OK = 0,
   CANCELLED = 1,
   UNKNOWN = 2,
