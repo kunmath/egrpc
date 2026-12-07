@@ -30,9 +30,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "route_guide.grpc.pb.h"
 #include "route_guide.pb.h"

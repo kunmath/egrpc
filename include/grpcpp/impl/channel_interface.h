@@ -69,7 +69,7 @@ std::chrono::steady_clock::time_point ToSteadyDeadline(
   const SteadyTp safe_max = SteadyTp::max() - std::chrono::seconds(1024);
   const SteadyDur max_rem = safe_max - steady_now;
   const long double max_rem_ld = std::chrono::duration<long double>(max_rem).count();
-  long double rem_ld;
+  long double rem_ld = 0.0L;
   if constexpr (std::is_same<Duration, typename Clock::duration>::value &&
                 std::is_integral<typename Duration::rep>::value) {
     // Subtract integral ticks before scaling to `long double` seconds so
