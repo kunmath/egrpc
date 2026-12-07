@@ -437,14 +437,13 @@ def test_pkgconfig_sysroot_shared_and_static_link(installed_prefix, tmp_path):
     for required_flag in ("-lnghttp2", "-lssl", "-lcrypto", "-pthread"):
         assert required_flag in static_pc_libs, static_pc_libs
 
-    # Static archive link: pass explicit libegrpc.a path alongside the private
-    # dependency flags returned by `pkg-config --static --libs egrpc`.
+    # Static archive link with shared system deps (libssl/libcrypto/libnghttp2
+    # linked dynamically — avoids needing transitive static-only libs like
+    # libjitterentropy.a / libzstd-dev from OpenSSL 3.5's Libs.private).
+    dep_libs = subprocess.check_output(
+        ["pkg-config", "--libs", "libnghttp2", "openssl"], env=host_pc_env, text=True
+    ).split()
     a_path = _find_installed_lib(sysroot, "libegrpc.a")
-    static_cmd_libs = [
-        str(a_path) if tok == "-legrpc" else tok
-        for tok in static_pc_libs
-        if not tok.startswith("-L")
-    ]
     out_static = tmp_path / "pc_static"
     subprocess.run(
         [
@@ -453,7 +452,9 @@ def test_pkgconfig_sysroot_shared_and_static_link(installed_prefix, tmp_path):
             *san_flags,
             str(src),
             *cflags,
-            *static_cmd_libs,
+            str(a_path),
+            *dep_libs,
+            "-pthread",
             "-o",
             str(out_static),
         ],
