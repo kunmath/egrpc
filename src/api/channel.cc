@@ -7,17 +7,19 @@
 
 #include <grpcpp/channel.h>
 #include <grpcpp/client_context.h>
-#include <grpcpp/grpcpp.h>
-#include <grpcpp/impl/client_unary_call.h>
+#include <grpcpp/impl/call_raw.h>
 #include <grpcpp/impl/rpc_method.h>
-#include <grpcpp/support/sync_stream.h>
+#include <grpcpp/support/config.h>
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -86,23 +88,106 @@ void DepositMetadata(const egrpc::internal::Http2Session::HeaderList& in,
   }
 }
 
-// Converts ClientContext's wall-clock deadline to a steady_clock deadline.
-// Returns false if the deadline is already in the past (caller fails fast
-// with DEADLINE_EXCEEDED before queuing anything).
-bool ComputeDeadline(const std::chrono::system_clock::time_point& wall_deadline,
+// Converts ClientContext's deadline (steady_clock when set via a non-system
+// clock, else wall-clock system_clock) to a steady_clock deadline. Returns
+// false if the deadline is already in the past (caller fails fast with
+// DEADLINE_EXCEEDED before queuing anything).
+bool ComputeDeadline(const std::optional<std::chrono::steady_clock::time_point>& steady_deadline,
+                     const std::chrono::system_clock::time_point& wall_deadline,
                      std::optional<std::chrono::steady_clock::time_point>* out) {
   out->reset();
-  if (wall_deadline == std::chrono::system_clock::time_point::max()) return true;
-  const auto now = std::chrono::system_clock::now();
-  if (wall_deadline <= now) return false;
-  const auto delta =
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(wall_deadline - now);
-  const auto steady_now = std::chrono::steady_clock::now();
-  if (delta >= std::chrono::steady_clock::time_point::max() - steady_now) {
+  if (steady_deadline.has_value()) {
+    if (*steady_deadline == std::chrono::steady_clock::time_point::max()) return true;
+    if (*steady_deadline <= std::chrono::steady_clock::now()) return false;
+    *out = *steady_deadline;
     return true;
   }
-  *out = steady_now + delta;
+  if (wall_deadline == std::chrono::system_clock::time_point::max()) return true;
+  // Delegate to ToSteadyDeadline so pre-1970 wall clocks cannot overflow
+  // `wall_deadline - now` and near-max deadlines get the same 1024 s guard
+  // band before EventThread::AddTimer.
+  const auto steady_tp = internal::ToSteadyDeadline(wall_deadline);
+  if (steady_tp == std::chrono::steady_clock::time_point::max()) return true;
+  if (steady_tp <= std::chrono::steady_clock::now()) return false;
+  *out = steady_tp;
   return true;
+}
+
+// Matches upstream MakeServiceUrlAndMethod (call_creds_util.cc): builds
+// service_url = "https://<authority without :443>/<package.Service>" and
+// method_name = "<Method>".
+void MakeServiceUrlAndMethod(const std::string& authority, const char* full_method_name,
+                             std::string* service_url, std::string* method_name) {
+  const std::string full = full_method_name != nullptr ? full_method_name : "";
+  std::string service;
+  const size_t last_slash = full.find_last_of('/');
+  if (last_slash == std::string::npos) {
+    service.clear();
+    method_name->clear();
+  } else if (last_slash == 0) {
+    service = full;
+    method_name->clear();
+  } else {
+    *method_name = full.substr(last_slash + 1);
+    service = full.substr(0, last_slash);
+  }
+  std::string host_and_port = authority;
+  const size_t port_delim = host_and_port.find_last_of(':');
+  if (port_delim != std::string::npos && host_and_port.compare(port_delim + 1, 3, "443") == 0 &&
+      host_and_port.size() == port_delim + 4) {
+    host_and_port.resize(port_delim);
+  }
+  *service_url = "https://" + host_and_port + service;
+}
+
+// Checks whether the call has already been cancelled or passed its deadline.
+// Used around synchronous CallCredentials callbacks so a slow or failing
+// plugin never masks cancellation or deadline expiry.
+Status CheckCancelOrDeadline(const ClientContext& context,
+                             const std::optional<std::chrono::steady_clock::time_point>& deadline) {
+  if (internal::ClientContextAccess::IsCancelRequested(&context)) {
+    return Status(StatusCode::CANCELLED, "Cancelled");
+  }
+  if (deadline.has_value() && *deadline <= std::chrono::steady_clock::now()) {
+    return Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded");
+  }
+  return Status();
+}
+
+Status ApplyCallCredentials(const std::shared_ptr<CallCredentials>& channel_creds,
+                            const std::shared_ptr<CallCredentials>& call_creds,
+                            const ClientContext& context,
+                            const std::optional<std::chrono::steady_clock::time_point>& deadline,
+                            const std::string& authority, const char* full_method_name,
+                            egrpc::internal::Http2Session::HeaderList* metadata) {
+  if (!channel_creds && !call_creds) return Status();
+  std::string service_url;
+  std::string method_name;
+  MakeServiceUrlAndMethod(authority, full_method_name, &service_url, &method_name);
+  internal::SimpleAuthContext auth_ctx;
+  std::multimap<std::string, std::string> cred_md;
+  const std::function<Status()> check_abort = [&context, &deadline]() {
+    return CheckCancelOrDeadline(context, deadline);
+  };
+  if (channel_creds) {
+    Status s = channel_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
+                                                   auth_ctx, &cred_md, check_abort);
+    Status abort_s = check_abort();
+    if (!abort_s.ok()) return abort_s;
+    if (!s.ok()) return s;
+  }
+  if (call_creds) {
+    Status s = call_creds->egrpc_apply_metadata(string_ref(service_url), string_ref(method_name),
+                                                auth_ctx, &cred_md, check_abort);
+    Status abort_s = check_abort();
+    if (!abort_s.ok()) return abort_s;
+    if (!s.ok()) return s;
+  }
+  metadata->reserve(metadata->size() + cred_md.size());
+  for (auto& kv : cred_md) {
+    metadata->emplace_back(kv.first, std::move(kv.second));
+  }
+  return Status();
 }
 
 Status ResultToStatus(const egrpc::internal::CallCompletion::Result& result,
@@ -290,8 +375,11 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
 
 }  // namespace internal
 
-Channel::Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status)
-    : impl_(std::move(impl)), lame_status_(std::move(lame_status)) {}
+Channel::Channel(std::shared_ptr<egrpc::internal::ChannelImpl> impl, Status lame_status,
+                 std::shared_ptr<CallCredentials> call_creds)
+    : impl_(std::move(impl)),
+      lame_status_(std::move(lame_status)),
+      call_creds_(std::move(call_creds)) {}
 
 Channel::~Channel() {
   // Deterministic shutdown on Channel destruction so any surviving
@@ -366,9 +454,11 @@ bool Channel::WaitForStateChangeImpl(grpc_connectivity_state last_observed,
   }
 }
 
-std::shared_ptr<Channel> Channel::FromImpl(std::unique_ptr<egrpc::internal::ChannelImpl> impl) {
+std::shared_ptr<Channel> Channel::FromImpl(std::unique_ptr<egrpc::internal::ChannelImpl> impl,
+                                           std::shared_ptr<CallCredentials> call_creds) {
   return std::shared_ptr<Channel>(
-      new Channel(std::shared_ptr<egrpc::internal::ChannelImpl>(std::move(impl)), Status()));
+      new Channel(std::shared_ptr<egrpc::internal::ChannelImpl>(std::move(impl)), Status(),
+                  std::move(call_creds)));
 }
 
 std::shared_ptr<Channel> Channel::Lame(Status lame_status) {
@@ -394,13 +484,10 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
   if (!impl_) return lame_status_;
 
   std::optional<std::chrono::steady_clock::time_point> deadline;
-  if (!ComputeDeadline(context->deadline_, &deadline)) {
+  if (!ComputeDeadline(context->steady_deadline_, context->deadline_, &deadline)) {
     return Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded");
   }
-
-  const uint64_t call_id = impl_->AllocateCallId();
-  auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
-  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+  if (context->IsCancelRequested()) {
     return Status(StatusCode::CANCELLED, "Cancelled");
   }
 
@@ -408,6 +495,19 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
   metadata.reserve(context->send_initial_metadata_.size());
   for (const auto& kv : context->send_initial_metadata_) {
     metadata.emplace_back(kv.first, kv.second);
+  }
+  const std::string& effective_authority =
+      !context->authority_.empty() ? context->authority_ : impl_->default_authority();
+  if (call_creds_ || context->creds_) {
+    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, *context, deadline,
+                                              effective_authority, method.name(), &metadata);
+    if (!cred_status.ok()) return cred_status;
+  }
+
+  const uint64_t call_id = impl_->AllocateCallId();
+  auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
+  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+    return Status(StatusCode::CANCELLED, "Cancelled");
   }
 
   (void)impl_->StartCall(egrpc::internal::CallMode::kUnary, method.name(), request,
@@ -437,14 +537,11 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
   if (!impl_) return std::make_unique<internal::ClientStreamRawImpl>(context, lame_status_);
 
   std::optional<std::chrono::steady_clock::time_point> deadline;
-  if (!ComputeDeadline(context->deadline_, &deadline)) {
+  if (!ComputeDeadline(context->steady_deadline_, context->deadline_, &deadline)) {
     return std::make_unique<internal::ClientStreamRawImpl>(
         context, Status(StatusCode::DEADLINE_EXCEEDED, "Deadline Exceeded"));
   }
-
-  const uint64_t call_id = impl_->AllocateCallId();
-  auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
-  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+  if (context->IsCancelRequested()) {
     return std::make_unique<internal::ClientStreamRawImpl>(
         context, Status(StatusCode::CANCELLED, "Cancelled"));
   }
@@ -453,6 +550,22 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
   metadata.reserve(context->send_initial_metadata_.size());
   for (const auto& kv : context->send_initial_metadata_) {
     metadata.emplace_back(kv.first, kv.second);
+  }
+  const std::string& effective_authority =
+      !context->authority_.empty() ? context->authority_ : impl_->default_authority();
+  if (call_creds_ || context->creds_) {
+    Status cred_status = ApplyCallCredentials(call_creds_, context->creds_, *context, deadline,
+                                              effective_authority, method.name(), &metadata);
+    if (!cred_status.ok()) {
+      return std::make_unique<internal::ClientStreamRawImpl>(context, std::move(cred_status));
+    }
+  }
+
+  const uint64_t call_id = impl_->AllocateCallId();
+  auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
+  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+    return std::make_unique<internal::ClientStreamRawImpl>(
+        context, Status(StatusCode::CANCELLED, "Cancelled"));
   }
 
   (void)impl_->StartCall(egrpc::internal::CallMode::kServerStreaming, method.name(), request,

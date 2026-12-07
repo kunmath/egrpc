@@ -8,6 +8,7 @@
 
 #include <grpc/impl/channel_arg_names.h>
 #include <grpc/impl/compression_types.h>
+#include <grpcpp/resource_quota.h>
 
 #include <map>
 #include <string>
@@ -56,6 +57,7 @@ class ChannelArguments {
   void SetCompressionAlgorithm(grpc_compression_algorithm algorithm) {
     SetInt(GRPC_COMPRESSION_CHANNEL_DEFAULT_ALGORITHM, static_cast<int>(algorithm));
   }
+  void SetResourceQuota(const ResourceQuota& /*resource_quota*/) {}
 
   // --- egrpc shim internal --------------------------------------------------
   const std::map<std::string, int>& egrpc_ints() const { return ints_; }

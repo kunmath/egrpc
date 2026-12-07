@@ -6,6 +6,7 @@ includedir=@EGRPC_PC_INCLUDEDIR@
 Name: egrpc
 Description: Lightweight client-only gRPC C++ library for embedded Linux
 Version: @PROJECT_VERSION@
-Requires.private: libnghttp2 openssl protobuf-lite
+Requires.private: libnghttp2 openssl
 Libs: -L${libdir} -legrpc
+Libs.private: -pthread
 Cflags: -I${includedir}

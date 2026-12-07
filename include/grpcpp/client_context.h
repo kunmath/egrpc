@@ -6,6 +6,8 @@
 #pragma once
 
 #include <grpc/impl/compression_types.h>
+#include <grpcpp/impl/channel_interface.h>
+#include <grpcpp/security/credentials.h>
 #include <grpcpp/support/string_ref.h>
 
 #include <chrono>
@@ -13,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace grpc {
@@ -33,9 +36,48 @@ class ClientContext {
   // Absolute deadline; enforced locally by the channel's EventThread timer
   // (including while queued) and encoded as the grpc-timeout header (§5.1,
   // §5.6). An already-expired deadline fails immediately with
-  // DEADLINE_EXCEEDED before anything is queued.
-  void set_deadline(const std::chrono::system_clock::time_point& deadline) { deadline_ = deadline; }
+  // DEADLINE_EXCEEDED before anything is queued. Accepts system_clock (as
+  // upstream) or any other std::chrono clock (e.g. steady_clock, which is
+  // immune to wall-clock NTP jumps on embedded devices).
+  void set_deadline(const std::chrono::system_clock::time_point& deadline) {
+    deadline_ = deadline;
+    steady_deadline_.reset();
+  }
+
+  template <typename Clock, typename Duration>
+  void set_deadline(const std::chrono::time_point<Clock, Duration>& deadline) {
+    using SteadyTp = std::chrono::steady_clock::time_point;
+    using SysTp = std::chrono::system_clock::time_point;
+    using SysDur = std::chrono::system_clock::duration;
+    const SteadyTp steady_tp = internal::ToSteadyDeadline(deadline);
+    steady_deadline_ = steady_tp;
+    if (steady_tp == SteadyTp::max()) {
+      deadline_ = SysTp::max();
+      return;
+    }
+    const SteadyTp steady_now = std::chrono::steady_clock::now();
+    const SysTp sys_now = std::chrono::system_clock::now();
+    if (steady_tp <= steady_now) {
+      deadline_ = sys_now;
+      return;
+    }
+    const SysDur rem_sys = std::chrono::duration_cast<SysDur>(steady_tp - steady_now);
+    // Pure integer overflow check (safe even when sys_now is pre-1970):
+    // if sys_now >= epoch, guard against exceeding SysTp::max(); if sys_now < 0,
+    // any non-negative SysDur added to sys_now stays <= SysTp::max().
+    if (sys_now.time_since_epoch() >= SysDur::zero() && rem_sys >= SysTp::max() - sys_now) {
+      deadline_ = SysTp::max();
+    } else {
+      deadline_ = sys_now + rem_sys;
+    }
+  }
+
   std::chrono::system_clock::time_point deadline() const { return deadline_; }
+
+  // Per-call credentials (composed with any channel-level CallCredentials from
+  // CompositeChannelCredentials). Set before the RPC starts.
+  void set_credentials(const std::shared_ptr<CallCredentials>& creds) { creds_ = creds; }
+  std::shared_ptr<CallCredentials> credentials() const { return creds_; }
 
   // Initial metadata sent with the call, added before the RPC starts. Keys
   // are lowercased and `-bin` values base64-encoded by the core on the way
@@ -126,6 +168,11 @@ class ClientContext {
   friend class grpc::internal::ClientStreamRawImpl;
   friend class grpc::internal::ClientContextAccess;
 
+  bool IsCancelRequested() const {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    return cancel_requested_;
+  }
+
   // Binds a cancel action for an in-flight call. Returns true if TryCancel()
   // was already invoked on this context before the call started.
   bool BindCancel(std::function<void()> fn) {
@@ -147,6 +194,8 @@ class ClientContext {
   }
 
   std::chrono::system_clock::time_point deadline_ = std::chrono::system_clock::time_point::max();
+  std::optional<std::chrono::steady_clock::time_point> steady_deadline_;
+  std::shared_ptr<CallCredentials> creds_;
   bool wait_for_ready_ = false;
   bool egrpc_status_is_local_ = false;
   bool egrpc_initial_metadata_received_ = false;
@@ -167,7 +216,7 @@ class ClientContext {
 
   // Leaf lock guarding TryCancel() across caller threads (§5.7). Never held
   // while invoking *cancel_fn_.
-  std::mutex cancel_mu_;
+  mutable std::mutex cancel_mu_;
   bool cancel_requested_ = false;
   std::shared_ptr<std::function<void()>> cancel_fn_;
 };
@@ -188,6 +237,9 @@ class ClientContextAccess {
   // cancellation. Returns true if TryCancel() was already requested.
   static bool BindCancel(ClientContext* context, std::function<void()> fn) {
     return context != nullptr && context->BindCancel(std::move(fn));
+  }
+  static bool IsCancelRequested(const ClientContext* context) {
+    return context != nullptr && context->IsCancelRequested();
   }
 };
 

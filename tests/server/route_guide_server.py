@@ -113,6 +113,8 @@ class RouteGuideTestServer:
         self._host = host
         self._peer_lock = threading.Lock()
         self._peers = []
+        self._md_lock = threading.Lock()
+        self._received_metadata = []
         self._attempt_lock = threading.Lock()
         self._attempts = {}
         self._server = None
@@ -132,6 +134,17 @@ class RouteGuideTestServer:
     def peers(self):
         with self._peer_lock:
             return list(self._peers)
+
+    @property
+    def received_metadata(self):
+        with self._md_lock:
+            return list(self._received_metadata)
+
+    def _record_metadata(self, method, invocation_metadata):
+        with self._md_lock:
+            self._received_metadata.append(
+                (method, [(k, v) for k, v in invocation_metadata])
+            )
 
     def _record_peer(self, peer):
         with self._peer_lock:
@@ -166,6 +179,7 @@ class RouteGuideTestServer:
         class _RouteGuideServicer(pb2_grpc.RouteGuideServicer):
             def GetFeature(self, request, context):
                 server_obj._record_peer(context.peer())
+                server_obj._record_metadata("GetFeature", context.invocation_metadata())
                 lat = request.latitude
                 lon = request.longitude
 
@@ -239,6 +253,7 @@ class RouteGuideTestServer:
                 return pb2.Feature(name="", location=request)
 
             def ListFeatures(self, request, context):
+                server_obj._record_metadata("ListFeatures", context.invocation_metadata())
                 mode = request.lo.latitude
 
                 # Mode 0: normal multi-feature stream with initial & trailing

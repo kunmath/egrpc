@@ -8,39 +8,93 @@
 #include <grpc/impl/connectivity_state.h>
 
 #include <chrono>
+#include <cmath>
+#include <type_traits>
 
 namespace grpc {
 
 namespace internal {
 
-// Converts any std::chrono deadline (upstream accepts
-// std::chrono::system_clock::time_point, the type ClientContext::set_deadline
-// takes; egrpc also accepts steady_clock and other chrono clocks) to an
-// absolute steady_clock deadline, saturating at steady_clock::time_point::max()
-// (= "no deadline") instead of overflowing.
+// Direct fast-path for native steady_clock::time_point: zero extra clock reads
+// and zero rounding. Saturates within 1024 s of SteadyTp::max() so downstream
+// `steady_clock::now() + (deadline - now)` in EventThread::AddTimer can never
+// overflow signed int64_t between two clock reads.
+inline std::chrono::steady_clock::time_point ToSteadyDeadline(
+    std::chrono::steady_clock::time_point deadline) {
+  using SteadyTp = std::chrono::steady_clock::time_point;
+  if (deadline >= SteadyTp::max() - std::chrono::seconds(1024)) return SteadyTp::max();
+  return deadline;
+}
+
+// Exact integer fast-path for native system_clock::time_point: zero floats,
+// overflow-safe on pre-1970 wall clocks, and enforces the same 1024 s guard
+// band before SteadyTp::max().
+inline std::chrono::steady_clock::time_point ToSteadyDeadline(
+    std::chrono::system_clock::time_point deadline) {
+  using SteadyTp = std::chrono::steady_clock::time_point;
+  using SteadyDur = std::chrono::steady_clock::duration;
+  using SysDur = std::chrono::system_clock::duration;
+  if (deadline == std::chrono::system_clock::time_point::max()) return SteadyTp::max();
+  const auto now = std::chrono::system_clock::now();
+  const auto steady_now = std::chrono::steady_clock::now();
+  if (deadline <= now) return steady_now;
+  const SysDur now_d = now.time_since_epoch();
+  const SysDur dl_d = deadline.time_since_epoch();
+  if (now_d < SysDur::zero() && dl_d > SysDur::max() + now_d) return SteadyTp::max();
+  const SteadyTp safe_max = SteadyTp::max() - std::chrono::seconds(1024);
+  const SteadyDur max_rem = safe_max - steady_now;
+  const SysDur diff = deadline - now;
+  // Compare in SysDur before widening to SteadyDur so a coarser system_clock
+  // (e.g. microseconds) cannot overflow when converted to nanoseconds.
+  if (diff >= std::chrono::duration_cast<SysDur>(max_rem)) return SteadyTp::max();
+  const SteadyDur rem = std::chrono::duration_cast<SteadyDur>(diff);
+  if (rem >= max_rem) return SteadyTp::max();
+  return steady_now + rem;
+}
+
+// Converts any other std::chrono deadline (custom clocks, floating-point or
+// arbitrary ratio durations) to an absolute steady_clock deadline, saturating
+// at steady_clock::time_point::max() (= "no deadline") instead of overflowing.
+// Uses `long double` seconds directly — never instantiating ratio_divide
+// against SteadyDur::period — and checks NaN and the upper bound before
+// casting to SteadyDur.
 template <typename Clock, typename Duration>
 std::chrono::steady_clock::time_point ToSteadyDeadline(
     const std::chrono::time_point<Clock, Duration>& deadline) {
   using SteadyTp = std::chrono::steady_clock::time_point;
+  using SteadyDur = std::chrono::steady_clock::duration;
   if (deadline == std::chrono::time_point<Clock, Duration>::max()) return SteadyTp::max();
   const auto now = Clock::now();
   const auto steady_now = std::chrono::steady_clock::now();
-  // Range checks in floating point first: comparing or subtracting
-  // `deadline` and `now` in their common (finer) duration type can overflow
-  // for coarse, far-future deadlines.
-  const double remaining_s = std::chrono::duration<double>(deadline.time_since_epoch()).count() -
-                             std::chrono::duration<double>(now.time_since_epoch()).count();
-  if (remaining_s >= std::chrono::duration<double>(SteadyTp::max() - steady_now).count()) {
-    return SteadyTp::max();
-  }
-  if (remaining_s <= 0) return steady_now;
-  if (remaining_s < 1e6) {  // near deadline: exact integer arithmetic is safe
+  const SteadyTp safe_max = SteadyTp::max() - std::chrono::seconds(1024);
+  const SteadyDur max_rem = safe_max - steady_now;
+  const long double max_rem_ld = std::chrono::duration<long double>(max_rem).count();
+  long double rem_ld = 0.0L;
+  if constexpr (std::is_same<Duration, typename Clock::duration>::value &&
+                std::is_integral<typename Duration::rep>::value) {
+    // Subtract integral ticks before scaling to `long double` seconds so
+    // distinct near-INT64_MAX ticks (e.g. 600 ms ticks at INT64_MAX - 6) do
+    // not round to the same floating-point timestamp.
     if (deadline <= now) return steady_now;
-    return steady_now +
-           std::chrono::duration_cast<std::chrono::steady_clock::duration>(deadline - now);
+    const Duration now_d = now.time_since_epoch();
+    const Duration dl_d = deadline.time_since_epoch();
+    if (now_d < Duration::zero() && dl_d > Duration::max() + now_d) {
+      rem_ld = std::chrono::duration<long double>(dl_d).count() -
+               std::chrono::duration<long double>(now_d).count();
+    } else {
+      rem_ld = std::chrono::duration<long double>(deadline - now).count();
+    }
+  } else {
+    rem_ld = std::chrono::duration<long double>(deadline.time_since_epoch()).count() -
+             std::chrono::duration<long double>(now.time_since_epoch()).count();
   }
-  return steady_now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                          std::chrono::duration<double>(remaining_s));
+  if (std::isnan(rem_ld) || rem_ld <= 0.0L) return steady_now;
+  if (rem_ld >= max_rem_ld) return SteadyTp::max();
+  const SteadyDur rem =
+      std::chrono::duration_cast<SteadyDur>(std::chrono::duration<long double>(rem_ld));
+  if (rem <= SteadyDur::zero()) return steady_now;
+  if (rem >= max_rem) return SteadyTp::max();
+  return steady_now + rem;
 }
 
 }  // namespace internal

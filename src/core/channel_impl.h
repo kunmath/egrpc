@@ -169,6 +169,8 @@ class ChannelImpl {
   uint32_t stream_window_size() const { return stream_window_; }
   // Effective receive message cap (clamped so stream_window_ >= cap + 5).
   size_t max_receive_message_size() const { return effective_max_receive_message_size_; }
+  // Channel's default :authority (immutable after construction; thread-safe).
+  const std::string& default_authority() const { return authority_; }
 
   // Diagnostics/tests (§8/M5): internal high-water counters, readable from
   // any thread (atomics written on the EventThread).

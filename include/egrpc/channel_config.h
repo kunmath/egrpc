@@ -6,6 +6,7 @@
 #pragma once
 
 #include <grpcpp/channel.h>
+#include <grpcpp/security/credentials.h>
 
 #include <chrono>
 #include <cstddef>
@@ -76,6 +77,20 @@ struct ChannelConfig {
   // Prepended to the built-in user-agent. Must not contain ASCII control
   // characters (0x00-0x1f, 0x7f).
   std::string user_agent_prefix;
+
+  // --- Extended TLS / authority / auth (appended to preserve aggregate order) --
+  // Optional in-memory mTLS client identity (PEM buffers; both or neither, and
+  // cannot be mixed with client_cert_path / client_key_path).
+  std::string client_cert_pem;
+  std::string client_key_pem;
+  // Optional overrides matching GRPC_ARG_DEFAULT_AUTHORITY and
+  // GRPC_SSL_TARGET_NAME_OVERRIDE_ARG. Must not contain ASCII control
+  // characters.
+  std::string default_authority;
+  std::string ssl_target_name_override;
+  // Optional channel-level call credentials (e.g. AccessTokenCredentials or
+  // MetadataCredentialsFromPlugin), applied to every RPC on the channel.
+  std::shared_ptr<grpc::CallCredentials> call_credentials;
 
   // Named profile for cellular links (§5.2): keepalive_time = 60 s,
   // keepalive_timeout = 20 s, keepalive_permit_without_calls = true,

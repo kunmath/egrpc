@@ -12,6 +12,7 @@ target (design §4, item 5 — codegen tools are host-side only).
 |-----------|---------|------|-----|---------|
 | gRPC | v1.85.4 | source tarball (extracts to `grpc-1.85.4/`) | https://github.com/grpc/grpc/archive/refs/tags/v1.85.4.tar.gz | `e2382869a2837e2e4f9d5ad291ae8e4b256d44def4d6839c2930a9f7b433249a` |
 | protoc | 35.1 | official prebuilt (linux-x86_64) | https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip | `6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7` |
+| protoc | 35.1 | official prebuilt (linux-aarch_64) | https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-aarch_64.zip | `01bf9d08808c7f96678b63f4bd8efa559bb4f83d5a7a270d5edaf507f9d5d9cf` |
 | protobuf | 35.1 | source (libprotoc, to build the plugin; extracts to `protobuf-35.1/`, does **not** bundle Abseil) | https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protobuf-35.1.tar.gz | `f0b6838e7522a8da96126d487068c959bc624926368f3024ac8fd03abd0a1ac4` |
 | abseil-cpp | 20250512.1 | source (the version protobuf 35.1 pins in its `MODULE.bazel`) | https://github.com/abseil/abseil-cpp/releases/download/20250512.1/abseil-cpp-20250512.1.tar.gz | `9b7a064305e9fd94d124ffa6cc358592eb42b5da588fb4e07d09254aa40086db` |
 
@@ -40,7 +41,7 @@ Outputs land in `tools/bin/{protoc,grpc_cpp_plugin}` and `tools/include/`.
 All downloads and build trees live in `tools/.pin-codegen-work/`. `tools/bin`,
 `tools/include`, and the work dir are ignored via the repository-root `.gitignore`
 and never committed. The script is idempotent (a stamp file, written only after the
-smoke test passes, records all pinned versions; re-runs no-op) and re-does everything with `--force`. It runs only on x86_64 Linux
+smoke test passes, records all pinned versions; re-runs no-op) and re-does everything with `--force`. It runs on x86_64 and aarch64 Linux
 and requires cmake >= 3.16, a C++17 compiler, `curl`, and `unzip`. `JOBS` controls
 build parallelism (default `$(nproc)`).
 

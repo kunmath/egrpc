@@ -36,8 +36,28 @@ ChannelConfig ChannelConfig::CellularProfile() {
 
 bool ChannelConfig::Validate(std::string* error) const {
   using std::chrono::milliseconds;
+  const bool have_paths = !client_cert_path.empty() || !client_key_path.empty();
+  const bool have_pem = !client_cert_pem.empty() || !client_key_pem.empty();
+  if (have_paths && have_pem) {
+    return Fail(error,
+                "mTLS client identity must be given either as file paths or as in-memory PEM, not "
+                "both");
+  }
   if (client_cert_path.empty() != client_key_path.empty()) {
     return Fail(error, "client_cert_path and client_key_path must be set together");
+  }
+  if (client_cert_pem.empty() != client_key_pem.empty()) {
+    return Fail(error, "client_cert_pem and client_key_pem must be set together");
+  }
+  if (internal::HasAsciiControlChar(default_authority)) {
+    return Fail(error, "default_authority must not contain ASCII control characters");
+  }
+  if (internal::HasAsciiControlChar(ssl_target_name_override)) {
+    return Fail(error, "ssl_target_name_override must not contain ASCII control characters");
+  }
+  if (!ssl_target_name_override.empty() && ssl_target_name_override[0] == '[' &&
+      internal::AuthorityHost(ssl_target_name_override).empty()) {
+    return Fail(error, "ssl_target_name_override has a malformed bracketed host");
   }
   if (max_concurrent_streams == 0) return Fail(error, "max_concurrent_streams must be > 0");
   if (keepalive_time <= milliseconds(0)) return Fail(error, "keepalive_time must be > 0");
@@ -145,12 +165,17 @@ std::shared_ptr<grpc::Channel> CreateChannel(const std::string& target,
   tls.ca_bundle_pem = config.ca_bundle_pem;
   tls.client_cert_path = config.client_cert_path;
   tls.client_key_path = config.client_key_path;
+  tls.client_cert_chain_pem = config.client_cert_pem;
+  tls.client_key_pem = config.client_key_pem;
   tls.insecure_skip_verify_for_testing_only = config.insecure_skip_verify_for_testing_only;
 
   internal::ChannelOptions options = internal::ChannelOptionsFromConfig(config);
+  internal::ApplyAuthorityAndSslOverride(config.default_authority, config.ssl_target_name_override,
+                                         &tls, &options);
 
   return grpc::Channel::FromImpl(
-      std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)));
+      std::make_unique<internal::ChannelImpl>(host, port, std::move(tls), std::move(options)),
+      config.call_credentials);
 }
 
 }  // namespace egrpc

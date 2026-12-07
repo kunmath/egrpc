@@ -77,9 +77,7 @@ bool ParseChannelTarget(const std::string& target, std::string* host, uint16_t* 
   return true;
 }
 
-namespace {
-
-bool HasControlChar(const std::string& s) {
+bool HasAsciiControlChar(const std::string& s) {
   for (const char c : s) {
     const auto u = static_cast<unsigned char>(c);
     if (u < 0x20 || u == 0x7f) return true;
@@ -87,7 +85,32 @@ bool HasControlChar(const std::string& s) {
   return false;
 }
 
-}  // namespace
+void ApplyAuthorityAndSslOverride(const std::string& default_authority,
+                                  const std::string& ssl_target_name_override, TlsConfig* tls,
+                                  ChannelOptions* options) {
+  const std::string override_host = AuthorityHost(ssl_target_name_override);
+  const bool has_override = !override_host.empty();
+  if (has_override) {
+    // SNI / certificate verification take a bare host name: drop any ":port"
+    // and IPv6 brackets.
+    tls->server_name_override = override_host;
+    // Upstream's security connector target name: the default authority's host,
+    // which (without default_authority) is the override itself.
+    options->ssl_override_target_name =
+        AuthorityHost(!default_authority.empty() ? default_authority : ssl_target_name_override);
+  } else if (!default_authority.empty()) {
+    // Upstream builds the security connector from the default authority, so it
+    // is also the SNI / certificate name unless an override is given.
+    tls->server_name_override = AuthorityHost(default_authority);
+  }
+  // Upstream: the SSL target name override also becomes the default :authority
+  // unless default_authority is set explicitly.
+  if (!default_authority.empty()) {
+    options->default_authority = default_authority;
+  } else if (has_override) {
+    options->default_authority = ssl_target_name_override;
+  }
+}
 
 grpc::Status BuildShimChannelSetup(const std::string& target,
                                    const std::shared_ptr<grpc::ChannelCredentials>& creds,
@@ -113,11 +136,12 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
   tls.ca_bundle_pem = ssl.pem_root_certs;  // empty ⇒ system trust store
   tls.client_cert_chain_pem = ssl.pem_cert_chain;
   tls.client_key_pem = ssl.pem_private_key;
+  out->call_creds = creds->egrpc_call_credentials();
 
   // Honored args (design §4.5): keepalive (§5.2), reconnect backoff (§5.3),
   // max message sizes, client idle timeout, primary user-agent, default
-  // authority, SSL target name override. Everything else is accepted and
-  // ignored.
+  // authority, SSL target name override. Everything else (including server-only
+  // GRPC_ARG_MAX_CONCURRENT_STREAMS) is accepted and ignored, as upstream.
   ChannelOptions& options = out->options;
   const auto& ints = args.egrpc_ints();
   auto int_arg = [&ints](const char* key) -> const int* {
@@ -167,7 +191,7 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
     return it == strings.end() ? nullptr : &it->second;
   };
   if (const std::string* v = string_arg(GRPC_ARG_PRIMARY_USER_AGENT_STRING)) {
-    if (HasControlChar(*v)) {
+    if (HasAsciiControlChar(*v)) {
       return Status(StatusCode::INVALID_ARGUMENT,
                     "invalid channel argument " GRPC_ARG_PRIMARY_USER_AGENT_STRING
                     ": user-agent prefix must not contain ASCII control characters");
@@ -179,12 +203,12 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
   // An empty override is treated as unset (the target / default-authority
   // host stays the TLS name).
   if (name_override != nullptr && name_override->empty()) name_override = nullptr;
-  if (authority != nullptr && HasControlChar(*authority)) {
+  if (authority != nullptr && HasAsciiControlChar(*authority)) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "invalid channel argument " GRPC_ARG_DEFAULT_AUTHORITY
                   ": authority must not contain ASCII control characters");
   }
-  if (name_override != nullptr && HasControlChar(*name_override)) {
+  if (name_override != nullptr && HasAsciiControlChar(*name_override)) {
     return Status(StatusCode::INVALID_ARGUMENT,
                   "invalid channel argument " GRPC_SSL_TARGET_NAME_OVERRIDE_ARG
                   ": name must not contain ASCII control characters");
@@ -199,26 +223,9 @@ grpc::Status BuildShimChannelSetup(const std::string& target,
     }
     name_override = nullptr;
   }
-  if (name_override != nullptr) {
-    // SNI / certificate verification take a bare host name: drop any
-    // ":port" and IPv6 brackets.
-    tls.server_name_override = AuthorityHost(*name_override);
-    // Upstream's security connector target name: the default authority's
-    // host, which (without GRPC_ARG_DEFAULT_AUTHORITY) is the override itself.
-    options.ssl_override_target_name =
-        AuthorityHost((authority != nullptr && !authority->empty()) ? *authority : *name_override);
-  } else if (authority != nullptr && !authority->empty()) {
-    // Upstream builds the security connector from the default authority, so
-    // it is also the SNI / certificate name unless an override is given.
-    tls.server_name_override = AuthorityHost(*authority);
-  }
-  // Upstream: the SSL target name override also becomes the default
-  // :authority unless GRPC_ARG_DEFAULT_AUTHORITY is set explicitly.
-  if (authority != nullptr && !authority->empty()) {
-    options.default_authority = *authority;
-  } else if (name_override != nullptr) {
-    options.default_authority = *name_override;
-  }
+  ApplyAuthorityAndSslOverride(authority != nullptr ? *authority : std::string(),
+                               name_override != nullptr ? *name_override : std::string(), &tls,
+                               &options);
   return Status();
 }
 
@@ -233,8 +240,10 @@ std::shared_ptr<Channel> CreateCustomChannel(const std::string& target,
   egrpc::internal::ShimChannelSetup setup;
   Status status = egrpc::internal::BuildShimChannelSetup(target, creds, args, &setup);
   if (!status.ok()) return Channel::Lame(std::move(status));
-  return Channel::FromImpl(std::make_unique<egrpc::internal::ChannelImpl>(
-      setup.host, setup.port, std::move(setup.tls), std::move(setup.options)));
+  return Channel::FromImpl(
+      std::make_unique<egrpc::internal::ChannelImpl>(setup.host, setup.port, std::move(setup.tls),
+                                                     std::move(setup.options)),
+      std::move(setup.call_creds));
 }
 
 std::shared_ptr<Channel> CreateChannel(const std::string& target,

@@ -8,7 +8,7 @@
 
 #include "core/call_state.h"
 #include "grpcpp/client_context.h"
-#include "grpcpp/support/sync_stream.h"
+#include "grpcpp/impl/call_raw.h"
 
 namespace grpc {
 namespace internal {

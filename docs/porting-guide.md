@@ -11,25 +11,33 @@ backoff, §5.8 `ClientReader` lifecycle).
 
 ## 1. Proto requirements
 
-egrpc serializes through protobuf-lite (`MessageLite`) and never uses
-reflection. Every `.proto` in the **transitive** import graph of your services
-must build under the lite runtime:
+`libegrpc` itself has **zero protobuf dependency** (`DT_NEEDED` contains only
+OpenSSL, nghttp2 and the C/C++ runtime). Message serialization lives in the
+header-only `SerializationTraits<T>` in `<grpcpp/impl/proto_utils.h>`, which
+matches any type derived from `google::protobuf::MessageLite` — including both
+`LITE_RUNTIME` messages **and** full `google::protobuf::Message` classes.
 
-```proto
-syntax = "proto3";
-package routeguide;
-option optimize_for = LITE_RUNTIME;
-```
+You have two options when porting:
 
-The option is wire-neutral: Python, Go, Java and upstream C++ servers ignore it,
-so the server can keep using the same files.
+1. **Minimal embedded footprint (recommended for Yocto/flash-constrained devices):**
+   add `option optimize_for = LITE_RUNTIME;` to your `.proto` graph and link
+   `protobuf-lite`:
+
+   ```proto
+   syntax = "proto3";
+   package routeguide;
+   option optimize_for = LITE_RUNTIME;
+   ```
+
+   The option is wire-neutral: Python, Go, Java and upstream C++ servers ignore
+   it, so the server keeps using the same files.
+2. **Zero `.proto` changes (existing monorepo / third-party protos such as OTLP
+   or Kuksa):** keep your existing `.proto` files unchanged and link full
+   `libprotobuf` alongside `egrpc`. Because `egrpc` never links `protobuf-lite`
+   itself, there are no duplicate-symbol or ODR conflicts with `libprotobuf`.
 
 Not supported:
 
-- protobuf reflection (`GetDescriptor()`, `GetReflection()`, `DescriptorPool`,
-  `DynamicMessage`), text format and JSON conversion of messages;
-- `google.protobuf.Any` reflection helpers (`PackFrom`/`UnpackTo` via
-  descriptors) and any proto that only builds against full `libprotobuf`;
 - server reflection and health-check services from `grpc++_reflection`.
 
 ## 2. Code generation
@@ -90,21 +98,25 @@ Never ship desktop-generated `.pb.{h,cc}` to the target. See
 
 ## 3. Build integration
 
-Requirements: a C++17 compiler, nghttp2, OpenSSL and protobuf-lite.
+Requirements: a C++17 compiler, nghttp2, OpenSSL, and whichever protobuf runtime
+(`protobuf-lite` or full `protobuf`) matches your generated `.pb.{h,cc}` files.
 `cmake --install` installs `libegrpc.so`, `libegrpc.a`, the `grpcpp/`, `grpc/`
-(only `grpc/impl/{connectivity_state,channel_arg_names,compression_types}.h`)
-and `egrpc/` headers, and `egrpc.pc`. egrpc ships a pkg-config file (no CMake
-package config), so in CMake use `find_package(PkgConfig)` plus
-`pkg_check_modules`:
+(`grpc/grpc.h`, `grpc/compression.h`, and
+`grpc/impl/{connectivity_state,channel_arg_names,compression_types}.h`) and
+`egrpc/` headers, a CMake package config (`egrpcConfig.cmake` exposing
+`egrpc::egrpc`, `egrpc::egrpc_shared`, and `egrpc::egrpc_static`, split so
+shared-only SDKs without `libegrpc.a` still import `egrpc::egrpc`), and
+`egrpc.pc`.
+
+### CMake (`find_package`, recommended)
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
 project(my_client CXX)
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_package(egrpc CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(EGRPC REQUIRED IMPORTED_TARGET egrpc)
+# Use `protobuf-lite` for LITE_RUNTIME protos, or `protobuf` for full protos.
 pkg_check_modules(PROTOBUF_LITE REQUIRED IMPORTED_TARGET protobuf-lite)
 
 add_executable(my_client
@@ -116,12 +128,33 @@ target_compile_options(my_client PRIVATE -Wall -Wextra -Werror)
 # Generated code is not yours: exempt it from -Werror.
 set_source_files_properties(gen/my_service.pb.cc gen/my_service.grpc.pb.cc
   PROPERTIES COMPILE_OPTIONS "-w")
-target_link_libraries(my_client PRIVATE PkgConfig::EGRPC PkgConfig::PROTOBUF_LITE)
+# Link egrpc::egrpc (shared) or egrpc::egrpc_static (static archive).
+target_link_libraries(my_client PRIVATE egrpc::egrpc PkgConfig::PROTOBUF_LITE)
 ```
 
+`egrpc::egrpc`, `egrpc::egrpc_shared`, and `egrpc::egrpc_static` are also
+defined as in-tree aliases, so `add_subdirectory(egrpc)` and `FetchContent`
+work with the exact same `target_link_libraries` line.
+
+### pkg-config / Makefiles
+
 Without CMake: `g++ -std=c++17 ... $(pkg-config --cflags --libs egrpc protobuf-lite)`.
-For static linking against `libegrpc.a`, use `pkg-config --static` so the
-private `libnghttp2 openssl protobuf-lite` requirements are added.
+To link `libegrpc.a` statically when both `libegrpc.so` and `libegrpc.a` are
+installed in the same directory, pass the archive path explicitly alongside the
+private dependencies from `pkg-config --static`:
+
+```sh
+g++ -std=c++17 main.cc ... $(pkg-config --cflags egrpc protobuf-lite) \
+  /path/to/libegrpc.a $(pkg-config --libs libnghttp2 openssl protobuf-lite) -pthread
+```
+
+`egrpc.pc` records the configured `CMAKE_INSTALL_PREFIX` so it works cleanly
+with `PKG_CONFIG_SYSROOT_DIR` under both Yocto's freedesktop `pkg-config` and
+`pkgconf` (pass `-DCMAKE_INSTALL_PREFIX=...` at configure time, or stage with
+`DESTDIR`). Note that `egrpc.pc` lists `Requires.private: libnghttp2 openssl`,
+so `pkg-config egrpc` expects `libnghttp2.pc` and `openssl.pc` to be visible
+on `PKG_CONFIG_PATH`; shared-only SDKs without those `-dev` packages should use
+CMake `find_package(egrpc CONFIG REQUIRED)` instead.
 
 Remove `grpc++`, `grpc`, `gpr`, Abseil, c-ares and re2 from your link line;
 egrpc does not need them. (On scarthgap, protobuf-lite 4.25.8 itself pulls in
@@ -268,18 +301,82 @@ an `INVALID_ARGUMENT` lame channel.
 - `grpc::Version()` (`<grpcpp/grpcpp.h>`) returns `"1.85.4-egrpc-0.1.0"`:
   the upstream grpc++ version egrpc mirrors, plus egrpc's own.
 
+### Call credentials (`CompositeChannelCredentials`, bearer tokens, plugins)
+
+Per-channel and per-call metadata authentication are supported for plugins that
+do not depend on post-handshake peer identity:
+
+- `grpc::AccessTokenCredentials(token)` attaches `authorization: Bearer <token>`.
+- `grpc::MetadataCredentialsPlugin` + `grpc::MetadataCredentialsFromPlugin(plugin)`
+  runs your plugin's `GetMetadata(service_url, method_name, auth_context, &md)`
+  for each RPC (ideal for rotating device JWTs). `service_url` matches upstream:
+  `"https://<authority without :443>/<package.Service>"`, and `method_name` is
+  `"<Method>"` (note: egrpc builds the default authority from the parsed
+  integer port, so a non-canonical target like `host:00443` normalizes to
+  `host:443` and strips `:443`). Plugin failures and illegal metadata keys/values
+  (including uppercase keys, bare `"-bin"`, and HTTP/2 reserved keys such as `te`
+  or `content-type` — stricter than upstream) fail the RPC locally with
+  `UNAVAILABLE`.
+- `grpc::CompositeCallCredentials(c1, c2)` composes two `CallCredentials`.
+- `grpc::CompositeChannelCredentials(channel_creds, call_creds)` binds call
+  credentials to a secure channel (returns `nullptr` if `channel_creds` is
+  insecure or either argument is null, matching upstream so tokens are never
+  sent in plaintext; passing `nullptr` to `CreateChannel` yields an
+  `INVALID_ARGUMENT` lame channel).
+- `grpc::ClientContext::set_credentials(call_creds)` attaches per-call
+  credentials (composed with any channel-level call credentials).
+
+```cpp
+auto ssl = grpc::SslCredentials(ssl_opts);
+auto auth = grpc::AccessTokenCredentials(device_jwt);
+auto channel = grpc::CreateChannel("api.example.com:443",
+                                   grpc::CompositeChannelCredentials(ssl, auth));
+```
+
+**Scope & threading contract (narrower than upstream):** Call credentials
+execute **synchronously on the caller thread** before enqueuing the RPC onto
+the channel's EventThread — and therefore before the TLS handshake and before
+the per-call `:authority` check. As a consequence:
+
+- The `grpc::AuthContext` passed to `MetadataCredentialsPlugin::GetMetadata` is
+  a synthetic context reporting `transport_security_type = "ssl"` with
+  `IsPeerAuthenticated() == false` and no peer certificate identity. Plugins
+  that inspect the verified peer certificate or require post-handshake
+  invocation are outside v0.1 scope.
+- Because the plugin runs synchronously on the caller thread, egrpc **cannot
+  interrupt a hung plugin** when `TryCancel()` or the RPC deadline fires
+  (including during `resilient_stream::stop()`). Once the plugin returns, egrpc
+  checks cancellation and deadline expiry before running any further credentials
+  or surfacing a plugin error, so a slow plugin failure does not mask
+  `CANCELLED` / `DEADLINE_EXCEEDED`. Keep plugins bounded or non-blocking, and
+  thread-safe if the channel is shared across caller threads.
+
 ### Other `ClientContext` members and remaining API gaps
 
+- `set_deadline(...)` accepts `std::chrono::system_clock::time_point` (as
+  upstream) **and** any other `std::chrono::time_point` such as
+  `std::chrono::steady_clock::now() + 5s` — recommended on embedded devices
+  whose wall clock may jump on NTP sync.
 - `set_fail_fast(bool)` (deprecated upstream) is `set_wait_for_ready(!b)`.
 - `set_compression_algorithm` / `compression_algorithm` store the value and
   are otherwise ignored (egrpc never compresses); `set_initial_metadata_corked`
   is a no-op (HEADERS and the single request message always go together).
-- Not provided, so code using them does not compile: call credentials
-  (`ClientContext::set_credentials`, `auth_context`, `AccessTokenCredentials`,
-  `MetadataCredentialsFromPlugin`, `CompositeChannelCredentials`, ...) and
-  `ChannelArguments::SetPointer`, `SetResourceQuota`, `SetSocketMutator`,
-  `SetGrpclbFallbackTimeout`, `SetChannelArgs`. For per-RPC bearer tokens use
-  `ctx.AddMetadata("authorization", "Bearer <token>")` on each call.
+- Compatibility headers `<grpc/grpc.h>`, `<grpc/compression.h>`,
+  `<grpcpp/resource_quota.h>` (`grpc::ResourceQuota` +
+  `ChannelArguments::SetResourceQuota`, accepted and ignored),
+  `<grpcpp/security/auth_context.h>`, and `<grpcpp/support/config.h>`
+  (`grpc::string`, `grpc::to_string`) are provided so clients such as
+  `opentelemetry-cpp` compile unchanged.
+- Not provided, so code using them does not compile: GCP/cloud-specific
+  credential factories (`GoogleDefaultCredentials`, `AltsCredentials`,
+  `ExternalAccountCredentials`, `StsCredentials`),
+  `grpc::experimental::MetadataCredentialsFromPlugin(plugin, min_security_level)`,
+  `ClientContext::auth_context()`, `<grpc/status.h>`, C-core `grpc_init()` /
+  `grpc_shutdown()`, and `ChannelArguments::SetPointer`, `SetSocketMutator`,
+  `SetGrpclbFallbackTimeout`, `SetChannelArgs`.
+- **ABI note:** egrpc is pre-1.0 (`0.1.0`); rebuilding existing egrpc
+  consumers is required across pre-1.0 layout updates (such as the
+  `ClientContext` deadline/credentials additions).
 
 ### Connectivity state
 
@@ -398,11 +495,15 @@ other key is accepted and silently ignored:
 The key macros come from `<grpc/impl/channel_arg_names.h>`, a copy of
 upstream's full list (and `GRPC_COMPRESSION_*` / `grpc_compression_algorithm`
 from `<grpc/impl/compression_types.h>`), so code naming any upstream key
-compiles. Load-balancing, service-config, proxy, compression, retry and
-other upstream keys have no effect; the upstream setters
-`SetLoadBalancingPolicyName()`, `SetServiceConfigJSON()` and
-`SetCompressionAlgorithm()` store their keys and are likewise ignored
-(egrpc is always `pick_first`, without service config or compression).
+compiles. Load-balancing, service-config, proxy, compression, retry, resource-quota,
+server-only `GRPC_ARG_MAX_CONCURRENT_STREAMS` (ignored on clients, as upstream),
+and other upstream keys have no effect; the upstream setters
+`SetLoadBalancingPolicyName()`, `SetServiceConfigJSON()`,
+`SetCompressionAlgorithm()`, and `SetResourceQuota()` are accepted and ignored
+(egrpc is always `pick_first`, without service config or compression). Note that
+egrpc defaults to **8** concurrent outgoing streams per channel (design §4.2);
+excess calls queue until a slot frees. To raise the limit, use
+`egrpc::ChannelConfig::max_concurrent_streams` with `egrpc::CreateChannel`.
 
 ### `ClientReader::Finish()` without draining
 
@@ -531,7 +632,12 @@ auto stub = routeguide::RouteGuide::NewStub(channel);
 ```
 
 `client_idle_timeout` (default 30 min, `0` disables) is the native
-counterpart of `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`.
+counterpart of `GRPC_ARG_CLIENT_IDLE_TIMEOUT_MS`. For in-memory mTLS, set
+`client_cert_pem` + `client_key_pem` (instead of `client_cert_path` /
+`client_key_path`; both forms cannot be mixed). `default_authority`,
+`ssl_target_name_override`, and `call_credentials` mirror
+`GRPC_ARG_DEFAULT_AUTHORITY`, `GRPC_SSL_TARGET_NAME_OVERRIDE_ARG`, and
+`CompositeChannelCredentials`.
 
 `CellularProfile()` sets `keepalive_time = 60 s`, `keepalive_timeout = 20 s`,
 `keepalive_permit_without_calls = true` (unlike the plain defaults, it pings

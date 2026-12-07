@@ -23,15 +23,18 @@
 // code=<code> features=<n>" and "STREAM_PEER peer=<peer>". Exit 0 when the
 // call ran (pytest asserts the values), 2 on usage error.
 
+#include <egrpc/channel_config.h>
 #include <grpcpp/grpcpp.h>
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "route_guide.grpc.pb.h"
 #include "route_guide.pb.h"
@@ -46,9 +49,30 @@ struct Args {
   std::string ssl_target_name_override;
   std::string default_authority;
   std::string call_authority;
+  std::string access_token;
+  std::string plugin_token;
+  std::string call_token;
   int deadline_ms = 10000;
   bool ignored_args = false;
   bool stream = false;
+  bool use_channel_config = false;
+  bool steady_deadline = false;
+};
+
+class StaticTokenPlugin final : public grpc::MetadataCredentialsPlugin {
+ public:
+  explicit StaticTokenPlugin(std::string token) : token_(std::move(token)) {}
+  grpc::Status GetMetadata(grpc::string_ref service_url, grpc::string_ref method_name,
+                           const grpc::AuthContext& /*channel_auth_context*/,
+                           std::multimap<grpc::string, grpc::string>* metadata) override {
+    metadata->emplace("x-plugin-token", token_);
+    metadata->emplace("x-plugin-service-url", std::string(service_url.data(), service_url.size()));
+    metadata->emplace("x-plugin-method", std::string(method_name.data(), method_name.size()));
+    return grpc::Status::OK;
+  }
+
+ private:
+  const std::string token_;
 };
 
 int Usage(const char* argv0) {
@@ -93,12 +117,22 @@ int main(int argc, char** argv) {
       a.default_authority = v;
     } else if (flag == "--call-authority") {
       a.call_authority = v;
+    } else if (flag == "--access-token") {
+      a.access_token = v;
+    } else if (flag == "--plugin-token") {
+      a.plugin_token = v;
+    } else if (flag == "--call-token") {
+      a.call_token = v;
     } else if (flag == "--deadline-ms") {
       a.deadline_ms = std::atoi(v);
     } else if (flag == "--ignored-args") {
       a.ignored_args = std::atoi(v) != 0;
     } else if (flag == "--stream") {
       a.stream = std::atoi(v) != 0;
+    } else if (flag == "--use-channel-config") {
+      a.use_channel_config = std::atoi(v) != 0;
+    } else if (flag == "--steady-deadline") {
+      a.steady_deadline = std::atoi(v) != 0;
     } else {
       return Usage(argv[0]);
     }
@@ -126,13 +160,45 @@ int main(int argc, char** argv) {
   }
   std::printf("VERSION version=%s\n", grpc::Version().c_str());
 
-  auto channel = grpc::CreateCustomChannel(a.target, grpc::SslCredentials(ssl), args);
+  std::shared_ptr<grpc::CallCredentials> ch_call_creds;
+  if (!a.access_token.empty()) {
+    ch_call_creds = grpc::AccessTokenCredentials(a.access_token);
+  }
+  if (!a.plugin_token.empty()) {
+    auto plugin_creds =
+        grpc::MetadataCredentialsFromPlugin(std::make_unique<StaticTokenPlugin>(a.plugin_token));
+    ch_call_creds =
+        ch_call_creds ? grpc::CompositeCallCredentials(ch_call_creds, plugin_creds) : plugin_creds;
+  }
+
+  std::shared_ptr<grpc::Channel> channel;
+  if (a.use_channel_config) {
+    egrpc::ChannelConfig cfg;
+    cfg.ca_bundle_pem = ssl.pem_root_certs;
+    cfg.client_cert_pem = ssl.pem_cert_chain;
+    cfg.client_key_pem = ssl.pem_private_key;
+    cfg.initial_reconnect_backoff = std::chrono::milliseconds(100);
+    cfg.max_reconnect_backoff = std::chrono::milliseconds(200);
+    cfg.ssl_target_name_override = a.ssl_target_name_override;
+    cfg.default_authority = a.default_authority;
+    cfg.call_credentials = ch_call_creds;
+    channel = egrpc::CreateChannel(a.target, cfg);
+  } else {
+    auto ch_creds = grpc::SslCredentials(ssl);
+    if (ch_call_creds) ch_creds = grpc::CompositeChannelCredentials(ch_creds, ch_call_creds);
+    channel = grpc::CreateCustomChannel(a.target, ch_creds, args);
+  }
   auto stub = routeguide::RouteGuide::NewStub(channel);
 
   grpc::ClientContext ctx;
   std::printf("PEER_BEFORE peer=%s\n", ctx.peer().c_str());
-  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(a.deadline_ms));
+  if (a.steady_deadline) {
+    ctx.set_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(a.deadline_ms));
+  } else {
+    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(a.deadline_ms));
+  }
   if (!a.call_authority.empty()) ctx.set_authority(a.call_authority);
+  if (!a.call_token.empty()) ctx.set_credentials(grpc::AccessTokenCredentials(a.call_token));
   routeguide::Point pt;
   pt.set_latitude(1000);
   pt.set_longitude(2000);
