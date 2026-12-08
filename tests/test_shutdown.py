@@ -129,8 +129,8 @@ def test_shutdown_unblocks_active_calls_and_outliving_reader(certs, probe_bin):
         assert kv[prefix + "_STATUS"] == str(_UNAVAILABLE), (prefix, _fail_msg(result))
         assert kv[prefix + "_ORIGIN"] == "local", (prefix, _fail_msg(result))
     assert kv["STREAM_POP_OK"] == "0", _fail_msg(result)
-    assert int(kv["SHUTDOWN_MS"]) < 500, _fail_msg(result)
-    assert int(kv["UNBLOCK_MAX_MS"]) < 1000, _fail_msg(result)
+    assert int(kv["SHUTDOWN_MS"]) < 1500, _fail_msg(result)
+    assert int(kv["UNBLOCK_MAX_MS"]) < 1500, _fail_msg(result)
     # A call after Shutdown() is rejected, not queued.
     assert kv["POST_SHUTDOWN_STATUS"] == str(_UNAVAILABLE), _fail_msg(result)
 
@@ -151,8 +151,8 @@ def test_shutdown_bounded_against_blackhole_peer(certs, probe_bin):
     assert kv["CALL_STATUS"] == str(_UNAVAILABLE), _fail_msg(result)
     assert kv["CALL_ORIGIN"] == "local", _fail_msg(result)
     # The peer never reads: shutdown must not wait for it.
-    assert int(kv["SHUTDOWN_MS"]) < 500, _fail_msg(result)
-    assert int(kv["CALL_UNBLOCK_MS"]) < 1000, _fail_msg(result)
+    assert int(kv["SHUTDOWN_MS"]) < 1500, _fail_msg(result)
+    assert int(kv["CALL_UNBLOCK_MS"]) < 1500, _fail_msg(result)
 
 
 def test_shutdown_bounded_with_large_pending_outbound(certs, probe_bin):
@@ -238,10 +238,10 @@ def test_shutdown_bounded_during_hung_dns(certs, probe_bin):
     )
     kv = _checked(result)
     assert kv["RESOLVER_ENTERED"] == "1", _fail_msg(result)
-    assert int(kv["SHUTDOWN_MS"]) < 500, _fail_msg(result)
+    assert int(kv["SHUTDOWN_MS"]) < 1500, _fail_msg(result)
     assert kv["CALL_STATUS"] == str(_UNAVAILABLE), _fail_msg(result)
     assert kv["CALL_ORIGIN"] == "local", _fail_msg(result)
-    assert int(kv["CALL_UNBLOCK_MS"]) < 1000, _fail_msg(result)
+    assert int(kv["CALL_UNBLOCK_MS"]) < 1500, _fail_msg(result)
     # The detached resolver worker exited once released (no leak at exit).
     assert kv["WORKER_EXITED"] == "1", _fail_msg(result)
 

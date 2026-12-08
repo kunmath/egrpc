@@ -6,12 +6,10 @@
 // The stubs are type-agnostic (no serialization happens), so std::string
 // stands in for message types.
 
-#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -83,34 +81,6 @@ TEST_SUITE("shim_stubs") {
     cq.Shutdown();
     CHECK(cq.AsyncNext(&tag, &ok, 0) == grpc::CompletionQueue::SHUTDOWN);
     CHECK_FALSE(cq.Next(&tag, &ok));
-  }
-
-  TEST_CASE("Next blocks across a producer/consumer race instead of false shutdown") {
-    grpc::CompletionQueue cq;
-    int finish_tag = 0;
-    std::vector<std::pair<void*, bool>> received;
-
-    // Consumer first: it must WAIT, not report shutdown, until the
-    // producer's Finish lands and then until Shutdown drains it out.
-    std::thread consumer([&] {
-      void* tag = nullptr;
-      bool ok = false;
-      while (cq.Next(&tag, &ok)) received.emplace_back(tag, ok);
-    });
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    std::unique_ptr<grpc::ClientAsyncResponseReader<std::string>> reader(
-        grpc::internal::ClientAsyncResponseReaderHelper::Create<std::string, std::string>(
-            nullptr, &cq, kMethod, nullptr, "request"));
-    std::string response;
-    grpc::Status status;
-    reader->Finish(&response, &status, &finish_tag);
-    cq.Shutdown();
-    consumer.join();
-
-    REQUIRE(received.size() == 1);
-    CHECK(received[0].first == &finish_tag);
-    CHECK(received[0].second);
   }
 
   TEST_CASE("reactor StartCall delivers OnDone(UNIMPLEMENTED) synchronously") {

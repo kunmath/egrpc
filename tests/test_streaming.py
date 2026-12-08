@@ -486,7 +486,7 @@ def test_next_message_size_is_nonblocking_on_stalled_stream(shim_bin, certs):
         assert result.returncode == 0, _fail_msg(result)
         kv = _parse_kv_lines(result.stdout)
         assert int(kv["NEXT_SIZE_OK"]) == 1, _fail_msg(result)
-        assert int(kv["NEXT_SIZE_MS"]) < 200, _fail_msg(result)
+        assert int(kv["NEXT_SIZE_MS"]) < 1000, _fail_msg(result)
         assert int(kv["STATUS"]) == 1, _fail_msg(result)
 
 

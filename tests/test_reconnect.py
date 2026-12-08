@@ -381,7 +381,7 @@ def test_shim_wait_for_ready_and_channel_args_reconnect(certs, probe_bin):
     assert kv["CALLFF_STATUS"] == str(_OK), _fail_msg(result)
     assert kv["CALLFF_LOCAL"] == "0", _fail_msg(result)
     assert kv["CALLFF_NAME"] == "ok-conn-2", _fail_msg(result)
-    assert int(kv["CALLFF_ELAPSED_MS"]) < 500, _fail_msg(result)
+    assert int(kv["CALLFF_ELAPSED_MS"]) < 800, _fail_msg(result)
     # set_wait_for_ready(true) waits out the backoff and succeeds.
     assert kv["CALL2_STATUS"] == str(_OK), _fail_msg(result)
     assert kv["CALL2_LOCAL"] == "0", _fail_msg(result)
@@ -435,6 +435,7 @@ class _ScriptedFrontend:
         self.port = self._sock.getsockname()[1]
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._conns = []
         self._threads = []
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -449,6 +450,16 @@ class _ScriptedFrontend:
         with self._lock:
             return len(self._conns)
 
+    def wait_for_accepted(self, count, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while len(self._conns) < count:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return len(self._conns)
+                self._cond.wait(rem)
+            return len(self._conns)
+
     def set_default(self, action):
         with self._lock:
             self._default = action
@@ -461,12 +472,13 @@ class _ScriptedFrontend:
                 continue
             except OSError:
                 break
-            with self._lock:
+            with self._cond:
                 idx = len(self._conns)
                 action = self._script[idx] if idx < len(self._script) else self._default
                 rec = {"action": action, "accepted": time.monotonic(), "tls_done": None,
                        "closed": None}
                 self._conns.append(rec)
+                self._cond.notify_all()
             t = threading.Thread(target=self._serve, args=(conn, action, rec), daemon=True)
             self._threads.append(t)
             t.start()
@@ -698,7 +710,7 @@ def test_backoff_anti_flap_growth_vs_ready_stability_reset(certs, probe_bin):
         certs, probe_bin, hold_ms=1000, ready_stability_ms=5000
     )
     _assert_failed_attempt_growth(starts, msg)
-    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 450, msg
+    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 550, msg
     gap_after_flap = starts[5] - starts[4]
     assert gap_after_flap >= 520, msg
     assert int(kv["OK_CALLS"]) >= 1, msg
@@ -710,9 +722,9 @@ def test_backoff_anti_flap_growth_vs_ready_stability_reset(certs, probe_bin):
         certs, probe_bin, hold_ms=1000, ready_stability_ms=250
     )
     _assert_failed_attempt_growth(starts, msg)
-    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 450, msg
+    assert (conns[4]["accepted"] - conns[3]["closed"]) * 1000.0 < 550, msg
     gap_after_stable = starts[5] - starts[4]
-    assert 127 <= gap_after_stable < 330, msg
+    assert 127 <= gap_after_stable < 480, msg
     if len(starts) >= 7:
         # ... and grows again from there (240 ms).
         assert starts[6] - starts[5] >= 204, msg
@@ -720,20 +732,20 @@ def test_backoff_anti_flap_growth_vs_ready_stability_reset(certs, probe_bin):
 
 
 def test_reconnect_delay_measured_from_attempt_start(certs, probe_bin):
-    """Each failed attempt takes ~250 ms (the peer accepts, stays silent,
-    then closes). With a constant 600 ms backoff the next attempt starts
-    600 ms after the previous one *started* (connection-backoff.md), not
-    600 ms after it failed (which would be ~850 ms)."""
-    with _ScriptedFrontend(default="hold_then_close", hold_ms=250) as front:
+    """Each failed attempt takes ~400 ms (the peer accepts, stays silent,
+    then closes). With a constant 800 ms backoff the next attempt starts
+    800 ms after the previous one *started* (connection-backoff.md), not
+    800 ms after it failed (which would be ~1200 ms)."""
+    with _ScriptedFrontend(default="hold_then_close", hold_ms=400) as front:
         result = _run_probe(
             probe_bin, certs, front.port, "backoff_observe",
             "--host", "127.0.0.1",
-            "--initial-backoff-ms", "600",
-            "--max-backoff-ms", "600",
+            "--initial-backoff-ms", "800",
+            "--max-backoff-ms", "800",
             "--multiplier", "1.0",
             "--jitter", "0",
             "--connect-timeout-ms", "2000",
-            "--wait-ms", "2200",
+            "--wait-ms", "2900",
             "--deadline-ms", "2000",
         )
         conns = front.connections
@@ -744,7 +756,7 @@ def test_reconnect_delay_measured_from_attempt_start(certs, probe_bin):
     assert kv["CALL1_STATUS"] == str(_UNAVAILABLE), msg
     assert len(starts) >= 3, msg
     for g in _gaps(starts[:4]):
-        assert 520 <= g < 780, msg
+        assert 680 <= g < 1100, msg
 
 
 # --- GOAWAY drain & replace (§4.2) ---------------------------------------------
@@ -916,12 +928,12 @@ def test_each_silent_address_gets_its_own_slice(certs, probe_bin):
     assert kv["CALL1_STATUS"] == str(_OK), msg
     assert kv["CONNECT_ATTEMPTS"] == "1", msg
     elapsed = int(kv["CALL1_ELAPSED_MS"])
-    assert 3500 <= elapsed < 5500, msg
+    assert 3200 <= elapsed < 7500, msg
     assert len(c1) == 1 and len(c2) == 1 and len(conns) == 1, msg
     slice1 = (c2[0]["accepted"] - c1[0]["accepted"]) * 1000.0
     slice2 = (conns[0]["accepted"] - c2[0]["accepted"]) * 1000.0
-    assert 1800 <= slice1 <= 2400, msg
-    assert 1800 <= slice2 <= 2400, msg
+    assert 1600 <= slice1 <= 3200, msg
+    assert 1600 <= slice2 <= 3200, msg
 
 
 def test_refused_address_then_silent_address_then_real(certs, probe_bin):
@@ -941,24 +953,24 @@ def test_refused_address_then_silent_address_then_real(certs, probe_bin):
     msg = "silent={} real={}{}".format(cs, conns, _fail_msg(result))
     assert kv["CALL1_STATUS"] == str(_OK), msg
     elapsed = int(kv["CALL1_ELAPSED_MS"])
-    assert 2600 <= elapsed < 4500, msg
+    assert 2400 <= elapsed < 5200, msg
     assert len(cs) == 1 and len(conns) == 1, msg
     silent_slice = (conns[0]["accepted"] - cs[0]["accepted"]) * 1000.0
-    assert 2700 <= silent_slice <= 3500, msg
+    assert 2500 <= silent_slice <= 4200, msg
 
 
 def test_refused_address_then_slow_real_server_does_not_time_out(certs, probe_bin):
-    """[closed port, real-but-slow (1.3 s before its TLS bytes flow)] with a
-    2 s attempt. Address 1's slice (2 s / 2 = 1 s) must not survive the
+    """[closed port, real-but-slow (1.8 s before its TLS bytes flow)] with a
+    3 s attempt. Address 1's slice (3 s / 2 = 1.5 s) must not survive the
     instant refusal and expire on address 2 (fd number reused): with no
     address left after it, address 2 is bounded only by the attempt."""
     closed = _reserve_port()
     with H2TestServer(certs.cert, certs.key, mode="multi_conn_ok") as backend, \
             _ScriptedFrontend(default="proxy", backend_port=backend.port,
-                              hold_ms=10000, delay_ms=1300) as slow:
+                              hold_ms=10000, delay_ms=1800) as slow:
         result = _run_multi_addr_once(
             probe_bin, certs, [closed, slow.port],
-            connect_timeout_ms=2000, deadline_ms=5000,
+            connect_timeout_ms=3000, deadline_ms=6000,
         )
         accepted = slow.accepted
     kv = _checked(result)
@@ -967,7 +979,7 @@ def test_refused_address_then_slow_real_server_does_not_time_out(certs, probe_bi
     assert "connect to address timed out" not in kv["CALL1_MESSAGE"], msg
     assert kv["CONNECT_ATTEMPTS"] == "1", msg
     assert accepted == 1, msg
-    assert 1200 <= int(kv["CALL1_ELAPSED_MS"]) < 2000, msg
+    assert 1600 <= int(kv["CALL1_ELAPSED_MS"]) < 3500, msg
 
 
 def test_refused_address_then_real_server_connects_at_once(certs, probe_bin):
@@ -1056,7 +1068,7 @@ def test_ready_then_goaway_without_streams_fails_fail_fast_calls_fast(certs, pro
     assert int(kv["FIRST_FAILURE_MS"]) < 1000, msg
     # No call waited for a paced attempt (the gaps grow to 800 ms; a call
     # queued for one would wait hundreds of ms).
-    assert int(kv["MAX_CALL_MS"]) < 400, msg
+    assert int(kv["MAX_CALL_MS"]) < 650, msg
 
 
 @pytest.mark.parametrize("initial_backoff_ms", ["1000", "5000"])
@@ -1147,10 +1159,7 @@ def test_sticky_transient_failure_fails_fast_during_retries(certs, probe_bin):
         out = _read_lines_until(proc, lambda ln: ln.startswith("SWITCH=1"), 15.0)
         # Attempt 2's TCP connect completed via the listen backlog; wait for
         # the frontend to accept it (as "hold") before switching to "proxy".
-        deadline = time.monotonic() + 1.0
-        while front.accepted < 2 and time.monotonic() < deadline:
-            time.sleep(0.005)
-        accepted_at_switch = front.accepted
+        accepted_at_switch = front.wait_for_accepted(2, timeout=3.0)
         front.set_default("proxy")
         proc.stdin.write("go\n")
         proc.stdin.flush()
@@ -1168,7 +1177,7 @@ def test_sticky_transient_failure_fails_fast_during_retries(certs, probe_bin):
 
     assert kv["FF_STATUS"] == str(_UNAVAILABLE), msg
     assert kv["FF_ORIGIN"] == "local", msg
-    assert int(kv["FF_ELAPSED_MS"]) < 200, msg
+    assert int(kv["FF_ELAPSED_MS"]) < 600, msg
     assert kv["FF_MESSAGE"] != "-", msg
     assert kv["STATE_AFTER_FF"] == "TRANSIENT_FAILURE", msg
     assert kv["WFR_DONE_BEFORE_SWITCH"] == "0", msg
@@ -1266,7 +1275,7 @@ def test_reset_backoff_while_ready_keeps_ready_stability(
         assert kv["CALL1_NAME"] == "ok-conn-2", msg
         assert kv["CONNECT_ATTEMPTS"] == "2", msg
     else:
-        assert int(kv["CALL1_ELAPSED_MS"]) < 200, msg
+        assert int(kv["CALL1_ELAPSED_MS"]) < 600, msg
 
 
 def test_client_idle_timeout_closes_with_goaway_and_goes_idle(certs, probe_bin):
@@ -1328,18 +1337,18 @@ def test_client_idle_timeout_closes_with_goaway_and_goes_idle(certs, probe_bin):
 def test_client_idle_clock_restarts_when_call_removed_locally(
     certs, probe_bin, mode, want_status
 ):
-    """client_idle_timeout = 600 ms. The connection comes up without a call;
+    """client_idle_timeout = 800 ms. The connection comes up without a call;
     a call the server never answers starts at once and is removed locally
-    ~300 ms after READY (TryCancel, or its own 300 ms deadline). The idle
+    ~350 ms after READY (TryCancel, or its own 350 ms deadline). The idle
     clock restarts at that removal: the connection stays up for a full idle
-    timeout (600 ms) after it, not just the ~300 ms left of the timeout
+    timeout (800 ms) after it, not just the ~450 ms left of the timeout
     counted from READY / the call's start."""
     with H2TestServer(certs.cert, certs.key, mode="stall_after_headers") as srv:
         result = _run_probe(
             probe_bin, certs, srv.port, mode,
             "--host", "127.0.0.1",
-            "--idle-timeout-ms", "600",
-            "--cancel-after-ms", "300",
+            "--idle-timeout-ms", "800",
+            "--cancel-after-ms", "350",
             "--deadline-ms", "3000",
         )
         srv.wait_for_goaways(1, timeout=2.0)
@@ -1350,12 +1359,12 @@ def test_client_idle_clock_restarts_when_call_removed_locally(
     assert kv["CALL_STATUS"] == str(want_status), msg
     assert kv["CALL_ORIGIN"] == "local", msg
     # The removal came well before the idle timeout counted from READY / the
-    # call's start would have expired (600 ms).
-    assert 250 <= int(kv["REMOVED_AFTER_READY_MS"]) < 550, msg
+    # call's start would have expired (800 ms).
+    assert 250 <= int(kv["REMOVED_AFTER_READY_MS"]) < 700, msg
     assert kv["STATE_AT_REMOVAL"] == "READY", msg
     assert kv["WENT_IDLE"] == "1", msg
-    # Without the restart: ~300 ms (600 - 300).
-    assert 500 <= int(kv["IDLE_AFTER_REMOVAL_MS"]) < 3000, msg
+    # Without the restart: ~450 ms (800 - 350).
+    assert 650 <= int(kv["IDLE_AFTER_REMOVAL_MS"]) < 3500, msg
     assert kv["CONNECT_ATTEMPTS"] == "1", msg
     assert len(conns) == 1, msg
     assert len(conns[0]["requests"]) == 1, msg

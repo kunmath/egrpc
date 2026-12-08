@@ -150,6 +150,7 @@ goaways [(last_stream_id, code)] received from the client, goaway_sent.
 Legacy single-connection modes record only index/accepted/tls_done/closed.
 """
 
+import errno
 import json
 import socket
 import ssl
@@ -483,7 +484,22 @@ class H2TestServer:
             # Inherited by accepted sockets; fixes the receive window small so
             # a non-reading server back-pressures the client quickly.
             self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-        self._listener.bind(("127.0.0.1", self._bind_port))
+        # A fixed port may still be held briefly by a just-stopped instance.
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                self._listener.bind(("127.0.0.1", self._bind_port))
+                break
+            except OSError as exc:
+                if (
+                    self._bind_port == 0
+                    or exc.errno != errno.EADDRINUSE
+                    or time.monotonic() >= deadline
+                ):
+                    self._listener.close()
+                    self._listener = None
+                    raise
+                time.sleep(0.05)
         self._listener.listen(8)
         self._listener.settimeout(0.25)
         self.port = self._listener.getsockname()[1]

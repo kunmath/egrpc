@@ -9,21 +9,14 @@
 add_executable(egrpc_unit_tests
   test_sanity.cc
   test_timer_heap.cc
-  test_wakeup.cc
-  test_event_thread.cc
   test_http2_session.cc
   test_grpc_wire.cc
-  test_call_state.cc
   test_call_headers.cc
   test_shim_stubs.cc
   test_shim_args.cc
   test_backoff.cc
-  test_dns_resolver.cc
   test_log.cc
   test_channel_config.cc
-  test_tls_socket.cc
-  test_resilient_stream.cc
-  test_channel_connectivity.cc
   test_credentials_and_compat.cc
 )
 

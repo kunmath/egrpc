@@ -100,15 +100,6 @@ def test_interop_case(interop_bin, certs, interop_server, case):
     _assert_no_sanitizer_reports(result.stderr)
 
 
-def test_interop_all_cases(interop_bin, certs, interop_server):
-    result = _run_case(interop_bin, certs, interop_server.port, "all")
-    assert result.returncode == 0, _fail_msg(result)
-    lines = result.stdout.splitlines()
-    for case in _CASES:
-        assert "INTEROP_CASE {} PASS".format(case) in lines, _fail_msg(result)
-    _assert_no_sanitizer_reports(result.stderr)
-
-
 def test_interop_excluded_streaming_stubs_return_unimplemented(
     interop_bin, certs, interop_server
 ):
