@@ -217,13 +217,14 @@ class ClientReaderFactory {
   template <class W>
   static ClientReader<R>* Create(ChannelInterface* channel, const RpcMethod& method,
                                  grpc::ClientContext* context, const W& request) {
-    std::string request_bytes;
-    Status s = SerializationTraits<W>::Serialize(request, &request_bytes);
+    std::string framed_request;
+    Status s = SerializationTraits<W>::SerializeFramed(request, &framed_request);
     if (!s.ok()) {
       ClientContextAccess::MarkStatusLocal(context);
       return new ClientReader<R>(std::move(s));
     }
-    return new ClientReader<R>(StartServerStreamRaw(channel, method, context, request_bytes));
+    return new ClientReader<R>(
+        StartServerStreamFramed(channel, method, context, std::move(framed_request)));
   }
 };
 

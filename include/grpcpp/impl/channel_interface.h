@@ -13,6 +13,8 @@
 
 namespace grpc {
 
+class Channel;
+
 namespace internal {
 
 // Direct fast-path for native steady_clock::time_point: zero extra clock reads
@@ -124,6 +126,9 @@ class ChannelInterface {
     }
     return true;
   }
+
+  // Internal fast downcast avoiding RTTI dynamic_cast on the per-RPC hot path.
+  virtual Channel* egrpc_as_channel() { return nullptr; }
 
  private:
   virtual bool WaitForStateChangeImpl(grpc_connectivity_state last_observed,

@@ -152,8 +152,10 @@ ChannelImpl::ChannelImpl(std::string host, uint16_t port, TlsConfig tls, Channel
                      ? options.default_authority
                      : (host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") + ":" +
                            std::to_string(port)),
-      target_((host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") + ":" +
-              std::to_string(port)),
+      user_agent_(FormatUserAgent(options.user_agent_prefix)),
+      target_(std::make_shared<const std::string>(
+          (host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") + ":" +
+          std::to_string(port))),
       tls_(std::move(tls)),
       options_(std::move(options)),
       effective_max_receive_message_size_(
@@ -167,9 +169,12 @@ ChannelImpl::ChannelImpl(std::string host, uint16_t port, TlsConfig tls, Channel
       resolver_(options_.resolve_fn),
       effective_keepalive_time_(options_.http2.keepalive_time) {
   effective_keepalive_time_ms_.store(effective_keepalive_time_.count(), std::memory_order_relaxed);
-  loop_.SetWakeupCallback([this] { DrainCancelQueue(); });
+  active_calls_.reserve(std::min<uint32_t>(options_.http2.max_concurrent_streams, 64));
+  loop_.SetWakeupCallback([this] { DrainWakeupQueues(); });
+  loop_.SetPostOpsCallback([this] { FlushAfterOps(); });
   loop_.SetFatalExitCallback([this] {
     ClearCancelQueue();
+    CloseIncomingQueues("event loop poll() error");
     FatalLoopExit("event loop poll() error");
   });
   loop_ok_ = loop_.Start();
@@ -188,23 +193,25 @@ ChannelImpl::CallHandle ChannelImpl::StartCall(
     Http2Session::HeaderList metadata,
     std::optional<std::chrono::steady_clock::time_point> deadline, uint64_t preallocated_id,
     std::shared_ptr<CallCompletion> prebound_completion, bool wait_for_ready,
-    std::string authority_override) {
+    std::string authority_override, bool already_framed) {
   const uint64_t call_id = preallocated_id != 0 ? preallocated_id : AllocateCallId();
   std::shared_ptr<CallCompletion> completion = prebound_completion
                                                    ? std::move(prebound_completion)
                                                    : std::make_shared<CallCompletion>(call_id);
   if (completion->call_id() == 0) completion->set_call_id(call_id);
-  completion->SetPeer(target_);
+  completion->SetPeerShared(target_);
 
   // Send-path bound (§4.5) and 32-bit gRPC length-prefix wire limit (§5.1):
   // checked before anything is queued, so the caller gets kResourceExhausted
   // without a wire exchange, like upstream.
+  const size_t payload_size =
+      already_framed ? (request.size() >= 5 ? request.size() - 5 : 0) : request.size();
   const size_t effective_max_send =
       std::min<size_t>(options_.max_send_message_size, std::numeric_limits<uint32_t>::max());
-  if (request.size() > effective_max_send) {
+  if (payload_size > effective_max_send) {
     CloseCompletionLocal(completion, StatusCode::kResourceExhausted,
-                         "Sent message larger than max (" + std::to_string(request.size()) +
-                             " vs. " + std::to_string(effective_max_send) + ")");
+                         "Sent message larger than max (" + std::to_string(payload_size) + " vs. " +
+                             std::to_string(effective_max_send) + ")");
     return {call_id, std::move(completion)};
   }
 
@@ -250,21 +257,36 @@ ChannelImpl::CallHandle ChannelImpl::StartCall(
     return {call_id, std::move(completion)};
   }
 
-  // shared_ptr wrapper: std::function requires copyable callables, and the
-  // body is worth not copying.
-  auto pc = std::make_shared<PendingCall>();
-  pc->call_id = call_id;
-  pc->mode = mode;
-  pc->completion = completion;
-  pc->method_path = method_path;
-  AppendGrpcFramePrefix(request.size(), &pc->framed_body);
-  pc->framed_body += request;
-  pc->metadata = std::move(metadata);
-  pc->deadline = deadline;
-  pc->wait_for_ready = wait_for_ready;
-  pc->authority = std::move(authority_override);
+  PendingCall pc;
+  pc.call_id = call_id;
+  pc.mode = mode;
+  pc.completion = completion;
+  pc.method_path = method_path;
+  if (already_framed) {
+    pc.framed_body = std::move(request);
+  } else {
+    pc.framed_body.reserve(5 + request.size());
+    AppendGrpcFramePrefix(request.size(), &pc.framed_body);
+    pc.framed_body += request;
+  }
+  pc.metadata = std::move(metadata);
+  pc.deadline = deadline;
+  pc.wait_for_ready = wait_for_ready;
+  pc.authority = std::move(authority_override);
 
-  if (!loop_.Post([this, pc] { HandleNewCall(std::move(*pc)); })) fail_unavailable();
+  bool admitted = false;
+  {
+    std::lock_guard<std::mutex> lock(incoming_mu_);
+    if (!incoming_closed_) {
+      incoming_calls_.push_back(std::move(pc));
+      admitted = true;
+    }
+  }
+  if (!admitted) {
+    fail_unavailable();
+  } else {
+    loop_.Wake();
+  }
   return {call_id, std::move(completion)};
 }
 
@@ -327,9 +349,58 @@ void ChannelImpl::ClearCancelQueue() {
   }
 }
 
+void ChannelImpl::DrainWakeupQueues() {
+  DrainCancelQueue();
+  DrainIncomingQueues();
+  FlushAfterOps();
+}
+
+void ChannelImpl::DrainIncomingQueues() {
+  drain_incoming_calls_.clear();
+  drain_incoming_reads_.clear();
+  {
+    std::lock_guard<std::mutex> lock(incoming_mu_);
+    drain_incoming_calls_.swap(incoming_calls_);
+    drain_incoming_reads_.swap(incoming_reads_);
+  }
+  for (auto& op : drain_incoming_reads_) {
+    HandleReadConsumed(op.call_id, op.wire_bytes);
+  }
+  drain_incoming_reads_.clear();
+  for (auto& pc : drain_incoming_calls_) {
+    HandleNewCall(std::move(pc));
+  }
+  drain_incoming_calls_.clear();
+}
+
+void ChannelImpl::CloseIncomingQueues(const char* fail_message) {
+  std::vector<PendingCall> remaining;
+  {
+    std::lock_guard<std::mutex> lock(incoming_mu_);
+    incoming_closed_ = true;
+    remaining.swap(incoming_calls_);
+    incoming_reads_.clear();
+  }
+  for (auto& pc : remaining) {
+    if (pc.completion->cancel_requested()) {
+      CloseCompletionLocal(pc.completion, StatusCode::kCancelled, "Cancelled");
+    } else {
+      CloseCompletionLocal(pc.completion, StatusCode::kUnavailable, fail_message);
+    }
+  }
+}
+
 void ChannelImpl::NotifyReadConsumed(uint64_t call_id, size_t wire_bytes) {
   if (!loop_ok_ || call_id == 0) return;
-  loop_.Post([this, call_id, wire_bytes] { HandleReadConsumed(call_id, wire_bytes); });
+  bool queued = false;
+  {
+    std::lock_guard<std::mutex> lock(incoming_mu_);
+    if (!incoming_closed_) {
+      incoming_reads_.push_back(ReadConsumedOp{call_id, wire_bytes});
+      queued = true;
+    }
+  }
+  if (queued) loop_.Wake();
 }
 
 void ChannelImpl::Shutdown() {
@@ -352,9 +423,10 @@ void ChannelImpl::Shutdown() {
   // the last op before thread exit, preventing any call from slipping in after
   // DoShutdown() and avoiding deadlock if poll() exited early.
   loop_.Stop([this] { DoShutdown(); });
-  // The EventThread has joined; drop any cancellation queued after its final
-  // drain (also covers a fatal poll() exit that skipped DoShutdown()).
+  // The EventThread has joined; drop any cancellation or call queued after its
+  // final drain (also covers a fatal poll() exit that skipped DoShutdown()).
   ClearCancelQueue();
+  CloseIncomingQueues(kShutDownMessage);
 }
 
 // --- Event-thread only -------------------------------------------------------
@@ -445,11 +517,13 @@ void ChannelImpl::HandleNewCall(PendingCall pc) {
       return;
     case ConnectivityState::kReady:
       // FIFO behind any already-queued calls; submits immediately when below
-      // the concurrent-stream cap and not draining after GOAWAY.
+      // the concurrent-stream cap and not draining after GOAWAY. Outbound
+      // frames are flushed once at the end of the RunPendingOps() batch so
+      // concurrent callers coalesce into one TLS record / write() syscall.
       pending_calls_.push_back(std::move(pc));
       PumpPendingCalls();
-      if (HasLiveSession()) FlushOutput();
-      RearmKeepalive();
+      needs_flush_ = true;
+      needs_rearm_keepalive_ = true;
       return;
     case ConnectivityState::kShutdown:
       FailPendingCall(pc, StatusCode::kUnavailable, kShutDownMessage);
@@ -464,6 +538,27 @@ void ChannelImpl::HandleCancelCall(uint64_t call_id) {
 void ChannelImpl::OnCallDeadline(uint64_t call_id) {
   TerminateCallById(call_id, StatusCode::kDeadlineExceeded, "Deadline Exceeded",
                     /*timer_already_fired=*/true);
+}
+
+std::unique_ptr<CallState> ChannelImpl::ExtractActiveCall(uint64_t call_id) {
+  for (size_t i = 0; i < active_calls_.size(); ++i) {
+    if (active_calls_[i]->call_id() == call_id) {
+      std::unique_ptr<CallState> call = std::move(active_calls_[i]);
+      if (i + 1 < active_calls_.size()) {
+        active_calls_[i] = std::move(active_calls_.back());
+      }
+      active_calls_.pop_back();
+      return call;
+    }
+  }
+  return nullptr;
+}
+
+CallState* ChannelImpl::FindActiveCall(uint64_t call_id) {
+  for (const auto& c : active_calls_) {
+    if (c->call_id() == call_id) return c.get();
+  }
+  return nullptr;
 }
 
 void ChannelImpl::TerminateCallById(uint64_t call_id, StatusCode code, const char* message,
@@ -481,18 +576,17 @@ void ChannelImpl::TerminateCallById(uint64_t call_id, StatusCode code, const cha
     }
   }
 
-  auto active_it = active_calls_.find(call_id);
-  if (active_it != active_calls_.end()) {
-    std::unique_ptr<CallState> call = std::move(active_it->second);
-    active_calls_.erase(active_it);
+  if (std::unique_ptr<CallState> call = ExtractActiveCall(call_id)) {
     last_call_activity_ = steady_clock::now();
     if (!timer_already_fired && call->deadline_timer() != 0) {
       loop_.CancelTimer(call->deadline_timer());
     }
     const int32_t sid = call->stream_id();
-    // Queue and flush RST_STREAM before waking the caller in FailLocal() so
-    // the reset is already dispatched by the time Finish()/UnaryCall() returns.
+    // Detach stream callbacks before tearing down CallState, and queue/flush
+    // RST_STREAM before waking the caller in FailLocal() so the reset is
+    // already dispatched by the time Finish()/UnaryCall() returns.
     if (HasLiveSession() && sid > 0) {
+      h2_->DetachStream(sid);
       h2_->ResetStream(sid, Http2Session::kHttp2Cancel);
       FlushOutput();
     }
@@ -522,13 +616,11 @@ void ChannelImpl::TerminateCallById(uint64_t call_id, StatusCode code, const cha
 }
 
 void ChannelImpl::HandleReadConsumed(uint64_t call_id, size_t wire_bytes) {
-  auto active_it = active_calls_.find(call_id);
-  if (active_it != active_calls_.end()) {
-    CallState* call = active_it->second.get();
+  if (CallState* call = FindActiveCall(call_id)) {
     call->DrainScannerToQueue();
     if (HasLiveSession() && call->stream_id() > 0 && wire_bytes > 0) {
       h2_->ConsumeStream(call->stream_id(), wire_bytes);
-      FlushOutput();
+      needs_flush_ = true;
     }
     return;
   }
@@ -575,7 +667,13 @@ void ChannelImpl::PumpPendingCalls() {
 }
 
 void ChannelImpl::SchedulePumpPendingCalls() {
-  if (pump_scheduled_ || !HasLiveSession()) return;
+  // While OnSocketReady() is still draining inbound frames, it is guaranteed
+  // to run PumpPendingCalls() + FlushOutput() right after DrainSocket()
+  // unwinds, so avoid scheduling an extra poll(0) turn per completed RPC.
+  // Once OnSocketReady() moves past DrainSocket() into FlushOutput(),
+  // will_pump_pending_ is false so stream closes triggered during FlushOutput()
+  // (e.g. nghttp2 sending RST_STREAM(PROTOCOL_ERROR)) still schedule a pump.
+  if (will_pump_pending_ || pump_scheduled_ || !HasLiveSession()) return;
   pump_scheduled_ = true;
   loop_.ScheduleNextTurn([this] {
     if (!pump_scheduled_) return;
@@ -613,6 +711,9 @@ void ChannelImpl::StartConnecting() {
   read_yield_pending_ = false;
   write_yield_pending_ = false;
   pump_scheduled_ = false;
+  needs_flush_ = false;
+  needs_rearm_keepalive_ = false;
+  default_authority_verified_ = false;
   tls_read_wants_write_ = false;
   tls_write_pending_ = false;
   tls_write_wants_read_ = false;
@@ -763,10 +864,13 @@ void ChannelImpl::StartSession() {
     }
     if (state_ == ConnectivityState::kConnecting) {
       // Peer first, so a thread woken by the READY transition sees it.
-      peer_address_.clear();
+      peer_address_.reset();
       if (connected_address_index_ < attempt_addresses_.size()) {
         preferred_address_ = attempt_addresses_[connected_address_index_];
-        peer_address_ = FormatPeerAddress(*preferred_address_);
+        std::string formatted = FormatPeerAddress(*preferred_address_);
+        if (!formatted.empty()) {
+          peer_address_ = std::make_shared<const std::string>(std::move(formatted));
+        }
       }
       SetState(ConnectivityState::kReady);
       last_call_activity_ = steady_clock::now();
@@ -807,6 +911,17 @@ void ChannelImpl::StartSession() {
   if (!h2_->ok()) {
     EnterTransientFailure(h2_->error());
     return;
+  }
+
+  // Pre-verify the channel's default :authority against this connection's
+  // verified peer certificate once per connection (avoids per-RPC string
+  // parsing and SAN lookups on the common default-authority path).
+  {
+    const std::string default_host = AuthorityHost(authority_);
+    const bool original_target = !options_.ssl_override_target_name.empty() &&
+                                 authority_ == options_.ssl_override_target_name;
+    default_authority_verified_ = WithoutRootDot(default_host) == sock_->tls_name() ||
+                                  original_target || sock_->PeerMatchesHost(default_host);
   }
 
   loop_.WatchFd(
@@ -857,12 +972,19 @@ void ChannelImpl::OnSocketReady(short revents) {
 
   const bool want_read = tls_read_wants_write_ ? (revents & (POLLOUT | POLLERR | POLLHUP)) != 0
                                                : (revents & (POLLIN | POLLERR | POLLHUP)) != 0;
-  if (want_read) DrainSocket();
-  // All Http2Session callbacks have unwound from here on.
-  if (HasLiveSession()) ProcessPendingIgnoredConsumes();
-  if (HasLiveSession()) ProcessPendingProtocolResets();
-  if (HasLiveSession()) ProcessPendingStreamResets();
-  if (HasLiveSession()) ProcessPendingGoaway();
+  {
+    struct WillPumpGuard {
+      bool& flag;
+      explicit WillPumpGuard(bool& f) : flag(f) { flag = true; }
+      ~WillPumpGuard() { flag = false; }
+    } guard(will_pump_pending_);
+    if (want_read) DrainSocket();
+    // All Http2Session callbacks have unwound from here on.
+    if (HasLiveSession()) ProcessPendingIgnoredConsumes();
+    if (HasLiveSession()) ProcessPendingProtocolResets();
+    if (HasLiveSession()) ProcessPendingStreamResets();
+    if (HasLiveSession()) ProcessPendingGoaway();
+  }
   // Stream closes, protocol resets, and server SETTINGS can open admission
   // slots (or finish a GOAWAY drain).
   if (HasLiveSession()) PumpPendingCalls();
@@ -888,14 +1010,13 @@ void ChannelImpl::ProcessPendingProtocolResets() {
   pending_protocol_resets_.clear();
   bool any_reset = false;
   for (uint64_t cid : resets) {
-    auto it = active_calls_.find(cid);
-    if (it == active_calls_.end()) continue;
-    std::unique_ptr<CallState> call = std::move(it->second);
-    active_calls_.erase(it);
+    std::unique_ptr<CallState> call = ExtractActiveCall(cid);
+    if (!call) continue;
     last_call_activity_ = steady_clock::now();
     if (call->deadline_timer() != 0) loop_.CancelTimer(call->deadline_timer());
     const int32_t sid = call->stream_id();
     if (h2_ != nullptr && sid > 0) {
+      h2_->DetachStream(sid);
       h2_->ResetStream(sid, Http2Session::kHttp2Cancel);
       any_reset = true;
     }
@@ -932,15 +1053,21 @@ void ChannelImpl::ProcessPendingGoaway() {
   // 2. Streams above last_stream_id were never processed by the server; fail
   //    them now rather than waiting out the drain. (nghttp2 normally already
   //    closed them with REFUSED_STREAM; this covers any it did not.)
-  for (auto it = active_calls_.begin(); it != active_calls_.end();) {
-    if (it->second->stream_id() <= goaway_last_stream_id_) {
-      ++it;
+  for (size_t i = 0; i < active_calls_.size();) {
+    if (active_calls_[i]->stream_id() <= goaway_last_stream_id_) {
+      ++i;
       continue;
     }
-    std::unique_ptr<CallState> call = std::move(it->second);
-    it = active_calls_.erase(it);
+    std::unique_ptr<CallState> call = std::move(active_calls_[i]);
+    if (i + 1 < active_calls_.size()) {
+      active_calls_[i] = std::move(active_calls_.back());
+    }
+    active_calls_.pop_back();
     if (call->deadline_timer() != 0) loop_.CancelTimer(call->deadline_timer());
-    if (call->stream_id() > 0) h2_->ResetStream(call->stream_id(), Http2Session::kHttp2Cancel);
+    if (call->stream_id() > 0) {
+      h2_->DetachStream(call->stream_id());
+      h2_->ResetStream(call->stream_id(), Http2Session::kHttp2Cancel);
+    }
     if (!call->TryPreemptTerminal()) call->FailLocal(StatusCode::kUnavailable, goaway_detail_);
   }
 
@@ -993,10 +1120,13 @@ void ChannelImpl::FailPendingCalls(StatusCode code, const std::string& message,
 void ChannelImpl::FailActiveCalls(const std::string& message) {
   auto active = std::move(active_calls_);
   active_calls_.clear();
-  for (auto& entry : active) {
-    if (entry.second->deadline_timer() != 0) loop_.CancelTimer(entry.second->deadline_timer());
-    if (!entry.second->TryPreemptTerminal()) {
-      entry.second->FailLocal(StatusCode::kUnavailable, message);
+  for (auto& call : active) {
+    if (h2_ != nullptr && call->stream_id() > 0) {
+      h2_->DetachStream(call->stream_id());
+    }
+    if (call->deadline_timer() != 0) loop_.CancelTimer(call->deadline_timer());
+    if (!call->TryPreemptTerminal()) {
+      call->FailLocal(StatusCode::kUnavailable, message);
     }
   }
 }
@@ -1010,10 +1140,112 @@ void ChannelImpl::FailDrainingCalls(const std::string& message) {
   }
 }
 
+void ChannelImpl::OnCallReassemblyBytes(size_t bytes) { UpdateMax(max_reassembly_bytes_, bytes); }
+
+void ChannelImpl::OnCallQueueDepth(size_t msgs, size_t bytes) {
+  UpdateMax(max_queued_messages_, msgs);
+  UpdateMax(max_queued_bytes_, bytes);
+}
+
+void ChannelImpl::OnCallProtocolError(uint64_t call_id) {
+  pending_protocol_resets_.push_back(call_id);
+}
+
+void ChannelImpl::OnStreamResponseHeaders(void* ctx, Http2Session::ParsedHeaders&& headers,
+                                          bool end_stream) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) call->OnParsedResponseHeaders(std::move(headers), end_stream);
+}
+
+void ChannelImpl::OnStreamTrailers(void* ctx, Http2Session::ParsedHeaders&& trailers) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) call->OnParsedTrailers(std::move(trailers));
+}
+
+void ChannelImpl::OnStreamData(void* ctx, const uint8_t* data, size_t len) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) {
+    const size_t ignored = call->OnData(data, len);
+    if (ignored > 0 && call->stream_id() > 0) {
+      pending_ignored_consumes_.emplace_back(call->stream_id(), ignored);
+    }
+  }
+}
+
+void ChannelImpl::OnStreamResponseEndStream(void* ctx) {
+  FinishActiveCall(static_cast<CallState*>(ctx), /*error_code=*/0, /*from_end_stream=*/true);
+}
+
+void ChannelImpl::OnStreamPeerReset(void* ctx, uint32_t /*error_code*/) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) call->OnPeerReset();
+}
+
+void ChannelImpl::OnStreamMetadataTooLarge(void* ctx) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) call->OnMetadataTooLarge();
+}
+
+size_t ChannelImpl::OnStreamPullCredit(void* ctx, bool mark_wakeup_if_zero) {
+  auto* call = static_cast<CallState*>(ctx);
+  return call != nullptr ? call->completion()->PullConsumedBytes(mark_wakeup_if_zero) : 0;
+}
+
+void ChannelImpl::OnStreamMarkCreditWanted(void* ctx) {
+  auto* call = static_cast<CallState*>(ctx);
+  if (call != nullptr) call->completion()->MarkReadWakeupNeeded();
+}
+
+void ChannelImpl::OnStreamClose(void* ctx, uint32_t error_code) {
+  FinishActiveCall(static_cast<CallState*>(ctx), error_code, /*from_end_stream=*/false);
+}
+
+void ChannelImpl::FinishActiveCall(CallState* call, uint32_t error_code, bool from_end_stream) {
+  if (call == nullptr) {
+    SchedulePumpPendingCalls();
+    return;
+  }
+  const uint64_t cid = call->call_id();
+  std::unique_ptr<CallState> c = ExtractActiveCall(cid);
+  if (!c) {
+    SchedulePumpPendingCalls();
+    return;
+  }
+  last_call_activity_ = steady_clock::now();
+  const int32_t sid = c->stream_id();
+  if (h2_ != nullptr && sid > 0) h2_->DetachStream(sid);
+  // The wire RPC has finished; cancel the deadline timer immediately even if
+  // buffered messages are still draining locally.
+  if (c->deadline_timer() != 0) {
+    loop_.CancelTimer(c->deadline_timer());
+    c->set_deadline_timer(0);
+  }
+  // Resolve local cancel / expired deadline precedence at the terminal
+  // transition so a late response arriving in the same drain turn cannot
+  // beat an already-requested TryCancel() or elapsed local deadline (§5.6, §5.7).
+  if (!c->TryPreemptTerminal()) {
+    c->OnClose(error_code);
+    if (c->is_draining()) {
+      draining_calls_.emplace(cid, std::move(c));
+    }
+  }
+  if (from_end_stream && h2_ != nullptr && sid > 0 && h2_->IsStreamLocalOpen(sid)) {
+    // Server sent response END_STREAM while our request upload is still open
+    // (e.g. zero request-body window + trailers-only error). Queue
+    // RST_STREAM(CANCEL) once ReceiveBytes() unwinds to release the stream.
+    pending_stream_resets_.push_back(sid);
+  }
+  // Deferred (we are inside an nghttp2 callback): admit queued calls into
+  // the freed slot, finish a GOAWAY drain, and re-arm keepalive for the
+  // 1 → 0 active-stream transition.
+  SchedulePumpPendingCalls();
+}
+
 void ChannelImpl::SubmitCall(PendingCall pc) {
   // Every call counts as activity for the client idle timeout, however it
   // ends (upstream's idle filter counts call starts).
-  last_call_activity_ = steady_clock::now();
+  const auto now = steady_clock::now();
+  last_call_activity_ = now;
   auto cancel_pending_timer = [&] {
     if (pc.deadline_timer != 0) {
       loop_.CancelTimer(pc.deadline_timer);
@@ -1036,21 +1268,23 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
   // while the channel was connecting must tell the server the time it has
   // *left*, not the time it started with. An expired deadline fails locally
   // without touching the wire, matching upstream's fail-fast.
-  std::optional<std::chrono::nanoseconds> timeout;
+  char timeout_buf[16];
+  size_t timeout_len = 0;
   if (pc.deadline.has_value()) {
-    const auto now = steady_clock::now();
     if (*pc.deadline <= now) {
       cancel_pending_timer();
       CloseCompletionLocal(pc.completion, StatusCode::kDeadlineExceeded, "Deadline Exceeded");
       return;
     }
-    timeout = std::chrono::duration_cast<std::chrono::nanoseconds>(*pc.deadline - now);
+    const auto rem = std::chrono::duration_cast<std::chrono::nanoseconds>(*pc.deadline - now);
+    timeout_len = EncodeGrpcTimeoutToBuf(rem, timeout_buf);
   }
 
   // Upstream SslCheckCallHost runs on every call's :authority (per-call or
   // channel default): its host must be covered by the server certificate
-  // this connection verified.
-  {
+  // this connection verified. Fast-path when using the pre-verified channel
+  // default authority.
+  if (!pc.authority.empty() || !default_authority_verified_) {
     const std::string& call_authority = !pc.authority.empty() ? pc.authority : authority_;
     const std::string call_host = AuthorityHost(call_authority);
     // It also admits the security connector's target name (compared against
@@ -1067,149 +1301,94 @@ void ChannelImpl::SubmitCall(PendingCall pc) {
   }
 
   const uint64_t cid = pc.call_id;
-  CallState::Hooks call_hooks;
-  call_hooks.on_reassembly_bytes = [this](size_t bytes) {
-    UpdateMax(max_reassembly_bytes_, bytes);
-  };
-  call_hooks.on_queue_depth = [this](size_t msgs, size_t bytes) {
-    UpdateMax(max_queued_messages_, msgs);
-    UpdateMax(max_queued_bytes_, bytes);
-  };
-  call_hooks.on_protocol_error = [this, cid] { pending_protocol_resets_.push_back(cid); };
-
-  auto call = std::make_unique<CallState>(effective_max_receive_message_size_, pc.mode,
-                                          pc.completion, options_.max_queued_messages,
-                                          effective_max_queued_bytes_, std::move(call_hooks));
+  auto call =
+      std::make_unique<CallState>(effective_max_receive_message_size_, pc.mode, pc.completion,
+                                  options_.max_queued_messages, effective_max_queued_bytes_,
+                                  CallState::Hooks{}, static_cast<CallState::Listener*>(this), cid);
   call->set_deadline_timer(pc.deadline_timer);
   call->set_deadline(pc.deadline);
   pc.deadline_timer = 0;
 
-  const Http2Session::HeaderList headers =
-      BuildRequestHeaders(!pc.authority.empty() ? pc.authority : authority_, pc.method_path,
-                          timeout, pc.metadata, options_.user_agent_prefix);
+  Http2Session::HeaderList normalized_metadata;
+  const Http2Session::HeaderList* extra_md = nullptr;
+  if (!pc.metadata.empty()) {
+    normalized_metadata = NormalizeOutgoingMetadata(pc.metadata);
+    if (!normalized_metadata.empty()) extra_md = &normalized_metadata;
+  }
 
-  // StreamHooks look up the EventThread-owned CallState by call_id so a
-  // local reset/cancel/protocol-error that already removed the CallState
-  // makes any subsequent nghttp2 callback a safe no-op (§5.7).
-  Http2Session::StreamHooks hooks;
-  hooks.on_response_headers = [this, cid](Http2Session::HeaderList h, bool end_stream) {
-    auto it = active_calls_.find(cid);
-    if (it != active_calls_.end()) it->second->OnResponseHeaders(std::move(h), end_stream);
-  };
-  hooks.on_trailers = [this, cid](Http2Session::HeaderList t) {
-    auto it = active_calls_.find(cid);
-    if (it != active_calls_.end()) it->second->OnTrailers(std::move(t));
-  };
-  hooks.on_data = [this, cid](const uint8_t* data, size_t len) {
-    auto it = active_calls_.find(cid);
-    if (it != active_calls_.end()) {
-      const size_t ignored = it->second->OnData(data, len);
-      if (ignored > 0 && it->second->stream_id() > 0) {
-        pending_ignored_consumes_.emplace_back(it->second->stream_id(), ignored);
-      }
-    }
-  };
-  hooks.on_peer_reset = [this, cid](uint32_t /*error_code*/) {
-    auto it = active_calls_.find(cid);
-    if (it != active_calls_.end()) it->second->OnPeerReset();
-  };
-  hooks.on_metadata_too_large = [this, cid] {
-    auto it = active_calls_.find(cid);
-    if (it != active_calls_.end()) it->second->OnMetadataTooLarge();
-  };
-  auto finish_active_call = [this, cid](uint32_t error_code, bool from_end_stream) {
-    auto it = active_calls_.find(cid);
-    if (it == active_calls_.end()) {
-      SchedulePumpPendingCalls();
-      return;
-    }
-    std::unique_ptr<CallState> c = std::move(it->second);
-    active_calls_.erase(it);
-    last_call_activity_ = steady_clock::now();
-    const int32_t sid = c->stream_id();
-    // The wire RPC has finished; cancel the deadline timer immediately even if
-    // buffered messages are still draining locally.
-    if (c->deadline_timer() != 0) {
-      loop_.CancelTimer(c->deadline_timer());
-      c->set_deadline_timer(0);
-    }
-    // Resolve local cancel / expired deadline precedence at the terminal
-    // transition so a late response arriving in the same drain turn cannot
-    // beat an already-requested TryCancel() or elapsed local deadline (§5.6, §5.7).
-    if (!c->TryPreemptTerminal()) {
-      c->OnClose(error_code);
-      if (c->is_draining()) {
-        draining_calls_.emplace(cid, std::move(c));
-      }
-    }
-    if (from_end_stream && h2_ != nullptr && sid > 0 && h2_->IsStreamLocalOpen(sid)) {
-      // Server sent response END_STREAM while our request upload is still open
-      // (e.g. zero request-body window + trailers-only error). Queue
-      // RST_STREAM(CANCEL) once ReceiveBytes() unwinds to release the stream.
-      pending_stream_resets_.push_back(sid);
-    }
-    // Deferred (we are inside an nghttp2 callback): admit queued calls into
-    // the freed slot, finish a GOAWAY drain, and re-arm keepalive for the
-    // 1 → 0 active-stream transition.
-    SchedulePumpPendingCalls();
-  };
-  hooks.on_response_end_stream = [finish_active_call]() {
-    finish_active_call(/*error_code=*/0, /*from_end_stream=*/true);
-  };
-  hooks.on_close = [finish_active_call](uint32_t error_code) {
-    finish_active_call(error_code, /*from_end_stream=*/false);
-  };
+  Http2Session::GrpcRequestHeaders req_headers;
+  req_headers.authority = !pc.authority.empty() ? &pc.authority : &authority_;
+  req_headers.authority_is_channel_lifetime = pc.authority.empty();
+  req_headers.method_path = &pc.method_path;
+  req_headers.user_agent = &user_agent_;
+  req_headers.timeout_data = timeout_len > 0 ? timeout_buf : nullptr;
+  req_headers.timeout_len = timeout_len;
+  req_headers.extra_metadata = extra_md;
 
-  h2_->OnCallsStarting(steady_clock::now());
-  const int32_t stream_id =
-      (pc.mode == CallMode::kServerStreaming)
-          ? h2_->SubmitServerStreamRequest(headers, std::move(pc.framed_body), std::move(hooks))
-          : h2_->SubmitUnaryRequest(headers, std::move(pc.framed_body), std::move(hooks));
+  h2_->OnCallsStarting(now);
+  const int32_t stream_id = h2_->SubmitGrpcRequest(
+      req_headers, std::move(pc.framed_body),
+      /*manual_flow_control=*/pc.mode == CallMode::kServerStreaming, /*delegate=*/this, call.get());
   if (stream_id < 0) {
     if (call->deadline_timer() != 0) loop_.CancelTimer(call->deadline_timer());
     call->FailLocal(StatusCode::kUnavailable, h2_->call_error());
     return;
   }
   call->OnSubmitted(stream_id);
-  if (!peer_address_.empty()) pc.completion->SetPeer(peer_address_);
+  if (peer_address_) pc.completion->SetPeerShared(peer_address_);
   connection_carried_call_ = true;
-  last_call_activity_ = steady_clock::now();
-  active_calls_.emplace(cid, std::move(call));
+  last_call_activity_ = now;
+  active_calls_.push_back(std::move(call));
   UpdateMax(max_active_calls_, active_calls_.size());
+}
+
+void ChannelImpl::FlushAfterOps() {
+  if (needs_flush_) {
+    needs_flush_ = false;
+    if (HasLiveSession() && !tls_read_wants_write_) FlushOutput();
+  }
+  if (needs_rearm_keepalive_) {
+    needs_rearm_keepalive_ = false;
+    RearmKeepalive();
+  }
 }
 
 void ChannelImpl::FlushOutput() {
   if (tls_read_wants_write_) return;
-  // Bound writes per event-loop turn (mirrors DrainSocket()'s read bound) so
-  // a huge outbound payload cannot starve Shutdown, Cancel, or deadline
-  // timers; the remainder is flushed by a next-turn continuation.
+  // Check for waiting control ops/timers every 256 KiB so a huge outbound
+  // payload cannot starve Shutdown, Cancel, or deadline timers; when no
+  // control work is waiting, keep writing without extra poll(0) yields.
   constexpr size_t kMaxWriteBytesPerTurn = 256 * 1024;
   size_t bytes_written_this_turn = 0;
   while (HasLiveSession()) {
     // Shutdown() is pending: let DoShutdown() run without delay.
     if (shutting_down_.load(std::memory_order_acquire)) return;
     if (bytes_written_this_turn >= kMaxWriteBytesPerTurn) {
-      // Budget spent: do not refill h2_'s output buffer this turn.
-      if (!h2_->WantWrite()) {
-        if (!h2_->error().empty()) {
-          EnterTransientFailure(h2_->error());
-        } else if (!h2_->WantRead()) {
-          EnterTransientFailure(goaway_received_ ? goaway_detail_ : "HTTP/2 session terminated");
+      if (!loop_.HasPendingWork(steady_clock::now())) {
+        bytes_written_this_turn = 0;
+      } else {
+        // Control work or a due timer is waiting: yield before refilling h2_.
+        if (!h2_->WantWrite()) {
+          if (!h2_->error().empty()) {
+            EnterTransientFailure(h2_->error());
+          } else if (!h2_->WantRead()) {
+            EnterTransientFailure(goaway_received_ ? goaway_detail_ : "HTTP/2 session terminated");
+          }
+          return;
+        }
+        // Resume after queued ops and due timers have run.
+        if (!write_yield_pending_) {
+          write_yield_pending_ = true;
+          loop_.ScheduleNextTurn([this] {
+            if (!write_yield_pending_) return;
+            write_yield_pending_ = false;
+            if (!HasLiveSession() || tls_write_pending_) return;
+            FlushOutput();
+            RearmKeepalive();
+          });
         }
         return;
       }
-      // Resume after queued ops and due timers have run.
-      if (!write_yield_pending_) {
-        write_yield_pending_ = true;
-        loop_.ScheduleNextTurn([this] {
-          if (!write_yield_pending_) return;
-          write_yield_pending_ = false;
-          if (!HasLiveSession() || tls_write_pending_) return;
-          FlushOutput();
-          RearmKeepalive();
-        });
-      }
-      return;
     }
     size_t len = 0;
     const uint8_t* data = h2_->PendingOutput(&len);
@@ -1248,18 +1427,38 @@ void ChannelImpl::FlushOutput() {
 }
 
 void ChannelImpl::DrainSocket() {
-  // Bound reads per event-loop turn (256 KiB) so sustained inbound traffic
-  // cannot starve Cancel, ReadConsumed, Shutdown, or deadline timers. If more
-  // data may remain (including in OpenSSL's SSL_pending buffer), schedule a
-  // next-turn continuation so queued ops and due timers run first.
-  constexpr int kMaxChunksPerTurn = 16;
+  // Check for waiting control ops/timers every 256 KiB (16 x 16 KiB) so
+  // sustained inbound traffic cannot starve Cancel, ReadConsumed, Shutdown,
+  // or deadline timers; when no control work is waiting, keep draining until
+  // the socket returns WANT_READ instead of forcing extra poll(0) turns.
+  constexpr int kMaxChunksBeforeCheck = 16;
   uint8_t buf[16384];
-  for (int i = 0; i < kMaxChunksPerTurn && HasLiveSession(); ++i) {
+  int chunks = 0;
+  // Captured once at DrainSocket() entry for the first chunk's keepalive
+  // liveness timestamp; subsequent chunks read a fresh clock.
+  const auto turn_now = steady_clock::now();
+  while (HasLiveSession()) {
+    if (chunks >= kMaxChunksBeforeCheck) {
+      if (shutting_down_.load(std::memory_order_acquire) ||
+          loop_.HasPendingWork(steady_clock::now())) {
+        if (!read_yield_pending_) {
+          read_yield_pending_ = true;
+          loop_.ScheduleNextTurn([this] {
+            if (!read_yield_pending_) return;
+            read_yield_pending_ = false;
+            if (HasLiveSession()) OnSocketReady(POLLIN);
+          });
+        }
+        return;
+      }
+      chunks = 0;
+    }
     size_t n = 0;
     const TlsSocket::IoStatus st = sock_->Read(buf, sizeof(buf), &n);
     if (st == TlsSocket::IoStatus::kOk) {
+      ++chunks;
       tls_read_wants_write_ = false;
-      if (!h2_->ReceiveBytes(steady_clock::now(), buf, n)) {
+      if (!h2_->ReceiveBytes(chunks == 1 ? turn_now : steady_clock::now(), buf, n)) {
         EnterTransientFailure(h2_->error());
         return;
       }
@@ -1289,14 +1488,6 @@ void ChannelImpl::DrainSocket() {
     }
     EnterTransientFailure(sock_->error().empty() ? "socket read failed" : sock_->error());
     return;
-  }
-  if (HasLiveSession() && !read_yield_pending_) {
-    read_yield_pending_ = true;
-    loop_.ScheduleNextTurn([this] {
-      if (!read_yield_pending_) return;
-      read_yield_pending_ = false;
-      if (HasLiveSession()) OnSocketReady(POLLIN);
-    });
   }
 }
 
@@ -1332,16 +1523,34 @@ void ChannelImpl::ArmIdleTimer() {
 
 void ChannelImpl::RearmKeepalive() {
   if (state_ != ConnectivityState::kReady || h2_ == nullptr) return;
+  const auto now = steady_clock::now();
+  const auto deadline = h2_->NextKeepaliveDeadline(now);
+  if (!deadline) {
+    if (keepalive_timer_ != 0) {
+      loop_.CancelTimer(keepalive_timer_);
+      keepalive_timer_ = 0;
+      keepalive_timer_due_.reset();
+    }
+    return;
+  }
+  // Lazy watchdog: when a timer is already armed for an earlier-or-equal
+  // deadline, keep it instead of cancelling and re-inserting on every read or
+  // RPC. When it fires, CheckKeepalive() observes the updated last_read_ and
+  // RearmKeepalive() schedules the remaining interval.
+  if (keepalive_timer_ != 0 && keepalive_timer_due_.has_value() &&
+      *deadline >= *keepalive_timer_due_) {
+    return;
+  }
   if (keepalive_timer_ != 0) {
     loop_.CancelTimer(keepalive_timer_);
     keepalive_timer_ = 0;
+    keepalive_timer_due_.reset();
   }
-  const auto now = steady_clock::now();
-  const auto deadline = h2_->NextKeepaliveDeadline(now);
-  if (!deadline) return;
   const auto delay = *deadline > now ? *deadline - now : steady_clock::duration::zero();
+  keepalive_timer_due_ = *deadline;
   keepalive_timer_ = loop_.AddTimer(delay, [this] {
     keepalive_timer_ = 0;
+    keepalive_timer_due_.reset();
     if (state_ != ConnectivityState::kReady || h2_ == nullptr) return;
     // §5.2: runs with or without calls in flight (permit_without_calls).
     if (h2_->CheckKeepalive(steady_clock::now()) == Http2Session::KeepaliveAction::kDead) {
@@ -1469,9 +1678,13 @@ void ChannelImpl::CancelTimersAndUnwatch() {
       *t = 0;
     }
   }
+  keepalive_timer_due_.reset();
   read_yield_pending_ = false;
   write_yield_pending_ = false;
   pump_scheduled_ = false;
+  needs_flush_ = false;
+  needs_rearm_keepalive_ = false;
+  default_authority_verified_ = false;
   tls_read_wants_write_ = false;
   tls_write_pending_ = false;
   tls_write_wants_read_ = false;
@@ -1486,6 +1699,7 @@ void ChannelImpl::DoShutdown() {
       HasLiveSession() && sock_->state() == TlsSocket::State::kConnected && !ssl_op_pending;
   SetState(ConnectivityState::kShutdown);
   DrainCancelQueue();  // settle already-requested cancels as CANCELLED
+  CloseIncomingQueues(kShutDownMessage);
   ClearCancelQueue();
   CancelTimersAndUnwatch();
 

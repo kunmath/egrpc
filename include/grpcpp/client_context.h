@@ -117,13 +117,25 @@ class ClientContext {
   // cancel_mu_ is allocation-free and noexcept.
   void TryCancel() {
     std::shared_ptr<std::function<void()>> fn;
+    std::weak_ptr<void> weak_ch;
+    std::weak_ptr<void> weak_comp;
+    CancelTrampoline trampoline = nullptr;
     {
       std::lock_guard<std::mutex> lock(cancel_mu_);
       if (cancel_requested_) return;
       cancel_requested_ = true;
       fn = cancel_fn_;
+      weak_ch = cancel_ch_;
+      weak_comp = cancel_comp_;
+      trampoline = cancel_trampoline_;
     }
-    if (fn && *fn) (*fn)();
+    if (trampoline != nullptr) {
+      if (auto comp = weak_comp.lock()) {
+        trampoline(weak_ch.lock(), comp);
+      }
+    } else if (fn && *fn) {
+      (*fn)();
+    }
   }
 
   // Server metadata: initial metadata is valid after WaitForInitialMetadata(),
@@ -145,7 +157,7 @@ class ClientContext {
   // then and for lame channels. Thread-safe.
   std::string peer() const {
     std::lock_guard<std::mutex> lock(peer_mu_);
-    return peer_;
+    return peer_ ? *peer_ : std::string();
   }
 
   // Upstream: core's debug string for a failed call. egrpc has no such
@@ -173,6 +185,22 @@ class ClientContext {
     return cancel_requested_;
   }
 
+  using CancelTrampoline = void (*)(const std::shared_ptr<void>&,
+                                    const std::shared_ptr<void>&) noexcept;
+
+  // Allocation-free cancel binding used on the hot RPC path. Returns true if
+  // TryCancel() was already invoked on this context before the call started.
+  bool BindCancelWeak(std::weak_ptr<void> ch, std::weak_ptr<void> comp,
+                      CancelTrampoline trampoline) noexcept {
+    std::lock_guard<std::mutex> lock(cancel_mu_);
+    if (cancel_requested_) return true;
+    cancel_ch_ = std::move(ch);
+    cancel_comp_ = std::move(comp);
+    cancel_trampoline_ = trampoline;
+    cancel_fn_.reset();
+    return false;
+  }
+
   // Binds a cancel action for an in-flight call. Returns true if TryCancel()
   // was already invoked on this context before the call started.
   bool BindCancel(std::function<void()> fn) {
@@ -180,10 +208,13 @@ class ClientContext {
     std::lock_guard<std::mutex> lock(cancel_mu_);
     if (cancel_requested_) return true;
     cancel_fn_ = std::move(shared_fn);
+    cancel_trampoline_ = nullptr;
+    cancel_ch_.reset();
+    cancel_comp_.reset();
     return false;
   }
 
-  void SetPeer(std::string peer) {
+  void SetPeer(std::shared_ptr<const std::string> peer) noexcept {
     std::lock_guard<std::mutex> lock(peer_mu_);
     peer_ = std::move(peer);
   }
@@ -191,6 +222,9 @@ class ClientContext {
   void UnbindCancel() {
     std::lock_guard<std::mutex> lock(cancel_mu_);
     cancel_fn_.reset();
+    cancel_trampoline_ = nullptr;
+    cancel_ch_.reset();
+    cancel_comp_.reset();
   }
 
   std::chrono::system_clock::time_point deadline_ = std::chrono::system_clock::time_point::max();
@@ -202,9 +236,9 @@ class ClientContext {
   std::multimap<std::string, std::string> send_initial_metadata_;
   std::string authority_;  // empty = channel default
   // Set by the call driver on completion (SetPeer); read by peer() from any
-  // thread.
+  // thread. Shared immutable string avoids per-RPC allocations.
   mutable std::mutex peer_mu_;
-  std::string peer_;
+  std::shared_ptr<const std::string> peer_;
   grpc_compression_algorithm compression_algorithm_ = GRPC_COMPRESS_NONE;
 
   // Received metadata storage + views into it. multimap nodes are stable,
@@ -215,10 +249,13 @@ class ClientContext {
   std::multimap<grpc::string_ref, grpc::string_ref> recv_trailing_view_;
 
   // Leaf lock guarding TryCancel() across caller threads (§5.7). Never held
-  // while invoking *cancel_fn_.
+  // while invoking *cancel_fn_ or cancel_trampoline_.
   mutable std::mutex cancel_mu_;
   bool cancel_requested_ = false;
   std::shared_ptr<std::function<void()>> cancel_fn_;
+  std::weak_ptr<void> cancel_ch_;
+  std::weak_ptr<void> cancel_comp_;
+  CancelTrampoline cancel_trampoline_ = nullptr;
 };
 
 namespace internal {

@@ -72,6 +72,7 @@ bool DecodeBinValue(const std::string& value, std::vector<std::string>* out) {
 void DepositMetadata(const egrpc::internal::Http2Session::HeaderList& in,
                      std::multimap<std::string, std::string>* storage,
                      std::multimap<string_ref, string_ref>* view) {
+  if (in.empty() && storage->empty() && view->empty()) return;
   storage->clear();
   view->clear();
   std::vector<std::string> elements;
@@ -201,18 +202,16 @@ Status ResultToStatus(const egrpc::internal::CallCompletion::Result& result,
   return Status(static_cast<StatusCode>(result.code), result.message, details);
 }
 
-// Builds a weak-referenced TryCancel hook that never keeps either
-// CallCompletion or ChannelImpl alive and performs zero heap allocations.
-std::function<void()> MakeCancelHook(const std::shared_ptr<egrpc::internal::ChannelImpl>& impl,
-                                     const std::shared_ptr<egrpc::internal::CallCompletion>& comp) {
-  std::weak_ptr<egrpc::internal::ChannelImpl> weak_ch = impl;
-  std::weak_ptr<egrpc::internal::CallCompletion> weak_comp = comp;
-  return [weak_ch, weak_comp]() noexcept {
-    if (auto c = weak_comp.lock()) {
-      c->RequestCancel();
-      if (auto ch = weak_ch.lock()) ch->CancelCall(c);
-    }
-  };
+// Allocation-free, noexcept TryCancel trampoline that never keeps either
+// CallCompletion or ChannelImpl alive.
+void CancelCallTrampoline(const std::shared_ptr<void>& ch_void,
+                          const std::shared_ptr<void>& comp_void) noexcept {
+  auto comp = std::static_pointer_cast<egrpc::internal::CallCompletion>(comp_void);
+  comp->RequestCancel();
+  if (ch_void) {
+    auto ch = std::static_pointer_cast<egrpc::internal::ChannelImpl>(ch_void);
+    ch->CancelCall(comp);
+  }
 }
 
 }  // namespace
@@ -223,12 +222,13 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
  public:
   ClientStreamRawImpl(ClientContext* context, std::weak_ptr<egrpc::internal::ChannelImpl> channel,
                       uint64_t call_id, std::shared_ptr<egrpc::internal::CallCompletion> completion,
-                      uint32_t max_receive_message_size)
+                      uint32_t max_receive_message_size, size_t credit_notify_threshold = 0)
       : context_(context),
         channel_(std::move(channel)),
         call_id_(call_id),
         completion_(std::move(completion)),
-        max_receive_message_size_(max_receive_message_size) {}
+        max_receive_message_size_(max_receive_message_size),
+        credit_notify_threshold_(credit_notify_threshold) {}
 
   // Locally-failed reader (lame channel, expired deadline, pre-cancel, ...).
   // `context` may be null; when set, Finish() marks its status local.
@@ -273,13 +273,15 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
     } guard{in_read_};
 #endif
     size_t wire_bytes = 0;
-    if (!completion_->PopMessage(response_bytes, &wire_bytes)) {
+    if (!completion_->PopMessage(response_bytes, &wire_bytes, credit_notify_threshold_)) {
       EnsureInitialMetadataDeposited();
       saw_eof_ = true;
       return false;
     }
     EnsureInitialMetadataDeposited();
-    if (auto ch = channel_.lock()) ch->NotifyReadConsumed(call_id_, wire_bytes);
+    if (wire_bytes > 0) {
+      if (auto ch = channel_.lock()) ch->NotifyReadConsumed(call_id_, wire_bytes);
+    }
     return true;
   }
 
@@ -327,7 +329,7 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
 
     if (context_ != nullptr) {
       context_->UnbindCancel();
-      context_->SetPeer(completion_->peer());
+      context_->SetPeer(completion_->peer_shared());
       // A local override (e.g. a response that failed to parse) wins over
       // whatever terminal status the wire produced.
       context_->egrpc_status_is_local_ =
@@ -362,6 +364,7 @@ class ClientStreamRawImpl final : public ClientStreamRaw {
   uint64_t call_id_ = 0;
   std::shared_ptr<egrpc::internal::CallCompletion> completion_;
   uint32_t max_receive_message_size_ = 0;
+  size_t credit_notify_threshold_ = 0;
   bool initial_metadata_deposited_ = false;
   bool read_started_ = false;
   bool saw_eof_ = false;
@@ -479,6 +482,14 @@ void ChannelResetConnectionBackoff(Channel* channel) {
 
 Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientContext* context,
                                       const std::string& request, std::string* response) {
+  std::string copy = request;
+  return BlockingUnaryCallShim(method, context, std::move(copy), response,
+                               /*already_framed=*/false);
+}
+
+Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientContext* context,
+                                      std::string&& request, std::string* response,
+                                      bool already_framed) {
   // Every early return below is a locally-generated status.
   context->egrpc_status_is_local_ = true;
   if (!impl_) return lame_status_;
@@ -492,9 +503,11 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
   }
 
   egrpc::internal::Http2Session::HeaderList metadata;
-  metadata.reserve(context->send_initial_metadata_.size());
-  for (const auto& kv : context->send_initial_metadata_) {
-    metadata.emplace_back(kv.first, kv.second);
+  if (!context->send_initial_metadata_.empty()) {
+    metadata.reserve(context->send_initial_metadata_.size());
+    for (const auto& kv : context->send_initial_metadata_) {
+      metadata.emplace_back(kv.first, kv.second);
+    }
   }
   const std::string& effective_authority =
       !context->authority_.empty() ? context->authority_ : impl_->default_authority();
@@ -506,16 +519,16 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
 
   const uint64_t call_id = impl_->AllocateCallId();
   auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
-  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+  if (context->BindCancelWeak(impl_, completion, &CancelCallTrampoline)) {
     return Status(StatusCode::CANCELLED, "Cancelled");
   }
 
-  (void)impl_->StartCall(egrpc::internal::CallMode::kUnary, method.name(), request,
+  (void)impl_->StartCall(egrpc::internal::CallMode::kUnary, method.name(), std::move(request),
                          std::move(metadata), deadline, call_id, completion,
-                         context->wait_for_ready_, context->authority_);
-  const egrpc::internal::CallCompletion::Result& result = completion->Wait();
+                         context->wait_for_ready_, context->authority_, already_framed);
+  egrpc::internal::CallCompletion::Result& result = completion->WaitMutable();
   context->UnbindCancel();
-  context->SetPeer(completion->peer());
+  context->SetPeer(completion->peer_shared());
   context->egrpc_status_is_local_ = (result.origin == egrpc::internal::StatusOrigin::kLocal);
   if (completion->initial_metadata_received()) context->egrpc_initial_metadata_received_ = true;
 
@@ -525,7 +538,7 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
                   &context->recv_trailing_view_);
 
   if (result.code == egrpc::internal::StatusCode::kOk) {
-    *response = result.response;
+    *response = std::move(result.response);
     return Status();
   }
   return ResultToStatus(result, &context->recv_trailing_metadata_);
@@ -533,6 +546,13 @@ Status Channel::BlockingUnaryCallShim(const internal::RpcMethod& method, ClientC
 
 std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
     const internal::RpcMethod& method, ClientContext* context, const std::string& request) {
+  std::string copy = request;
+  return StartServerStreamShim(method, context, std::move(copy), /*already_framed=*/false);
+}
+
+std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
+    const internal::RpcMethod& method, ClientContext* context, std::string&& request,
+    bool already_framed) {
   // Local early returns are marked local by ClientStreamRawImpl::Finish().
   if (!impl_) return std::make_unique<internal::ClientStreamRawImpl>(context, lame_status_);
 
@@ -547,9 +567,11 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
   }
 
   egrpc::internal::Http2Session::HeaderList metadata;
-  metadata.reserve(context->send_initial_metadata_.size());
-  for (const auto& kv : context->send_initial_metadata_) {
-    metadata.emplace_back(kv.first, kv.second);
+  if (!context->send_initial_metadata_.empty()) {
+    metadata.reserve(context->send_initial_metadata_.size());
+    for (const auto& kv : context->send_initial_metadata_) {
+      metadata.emplace_back(kv.first, kv.second);
+    }
   }
   const std::string& effective_authority =
       !context->authority_.empty() ? context->authority_ : impl_->default_authority();
@@ -563,21 +585,23 @@ std::unique_ptr<internal::ClientStreamRaw> Channel::StartServerStreamShim(
 
   const uint64_t call_id = impl_->AllocateCallId();
   auto completion = std::make_shared<egrpc::internal::CallCompletion>(call_id);
-  if (context->BindCancel(MakeCancelHook(impl_, completion))) {
+  if (context->BindCancelWeak(impl_, completion, &CancelCallTrampoline)) {
     return std::make_unique<internal::ClientStreamRawImpl>(
         context, Status(StatusCode::CANCELLED, "Cancelled"));
   }
 
-  (void)impl_->StartCall(egrpc::internal::CallMode::kServerStreaming, method.name(), request,
-                         std::move(metadata), deadline, call_id, completion,
-                         context->wait_for_ready_, context->authority_);
+  (void)impl_->StartCall(egrpc::internal::CallMode::kServerStreaming, method.name(),
+                         std::move(request), std::move(metadata), deadline, call_id, completion,
+                         context->wait_for_ready_, context->authority_, already_framed);
 
   const size_t max_recv = impl_->max_receive_message_size();
   const uint32_t max_recv_u32 = max_recv >= std::numeric_limits<uint32_t>::max()
                                     ? std::numeric_limits<uint32_t>::max()
                                     : static_cast<uint32_t>(max_recv);
-  return std::make_unique<internal::ClientStreamRawImpl>(context, impl_, call_id,
-                                                         std::move(completion), max_recv_u32);
+  const size_t credit_threshold =
+      std::max<size_t>(1, static_cast<size_t>(impl_->stream_window_size()) / 4);
+  return std::make_unique<internal::ClientStreamRawImpl>(
+      context, impl_, call_id, std::move(completion), max_recv_u32, credit_threshold);
 }
 
 namespace internal {
@@ -585,12 +609,24 @@ namespace internal {
 Status BlockingUnaryCallRaw(ChannelInterface* channel, const RpcMethod& method,
                             ClientContext* context, const std::string& request,
                             std::string* response) {
-  auto* egrpc_channel = dynamic_cast<Channel*>(channel);
+  auto* egrpc_channel = channel != nullptr ? channel->egrpc_as_channel() : nullptr;
   if (egrpc_channel == nullptr) {
     ClientContextAccess::MarkStatusLocal(context);
     return Status(StatusCode::INTERNAL, "channel was not created by egrpc's grpc::CreateChannel");
   }
   return egrpc_channel->BlockingUnaryCallShim(method, context, request, response);
+}
+
+Status BlockingUnaryCallFramed(ChannelInterface* channel, const RpcMethod& method,
+                               ClientContext* context, std::string&& framed_request,
+                               std::string* response) {
+  auto* egrpc_channel = channel != nullptr ? channel->egrpc_as_channel() : nullptr;
+  if (egrpc_channel == nullptr) {
+    ClientContextAccess::MarkStatusLocal(context);
+    return Status(StatusCode::INTERNAL, "channel was not created by egrpc's grpc::CreateChannel");
+  }
+  return egrpc_channel->BlockingUnaryCallShim(method, context, std::move(framed_request), response,
+                                              /*already_framed=*/true);
 }
 
 std::unique_ptr<ClientStreamRaw> MakeClientStreamRawForCompletion(
@@ -605,13 +641,27 @@ std::unique_ptr<ClientStreamRaw> StartServerStreamRaw(ChannelInterface* channel,
                                                       const RpcMethod& method,
                                                       ClientContext* context,
                                                       const std::string& request) {
-  auto* egrpc_channel = dynamic_cast<Channel*>(channel);
+  auto* egrpc_channel = channel != nullptr ? channel->egrpc_as_channel() : nullptr;
   if (egrpc_channel == nullptr) {
     return std::make_unique<ClientStreamRawImpl>(
         context,
         Status(StatusCode::INTERNAL, "channel was not created by egrpc's grpc::CreateChannel"));
   }
   return egrpc_channel->StartServerStreamShim(method, context, request);
+}
+
+std::unique_ptr<ClientStreamRaw> StartServerStreamFramed(ChannelInterface* channel,
+                                                         const RpcMethod& method,
+                                                         ClientContext* context,
+                                                         std::string&& framed_request) {
+  auto* egrpc_channel = channel != nullptr ? channel->egrpc_as_channel() : nullptr;
+  if (egrpc_channel == nullptr) {
+    return std::make_unique<ClientStreamRawImpl>(
+        context,
+        Status(StatusCode::INTERNAL, "channel was not created by egrpc's grpc::CreateChannel"));
+  }
+  return egrpc_channel->StartServerStreamShim(method, context, std::move(framed_request),
+                                              /*already_framed=*/true);
 }
 
 }  // namespace internal

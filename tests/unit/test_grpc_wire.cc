@@ -331,6 +331,30 @@ TEST_SUITE("grpc_wire") {
     CHECK(s.buffered_bytes() == 0u);
   }
 
+  TEST_CASE("Scanner: many empty frames queued behind backlog stay bounded and drain cleanly") {
+    constexpr int kCount = 20000;
+    GrpcMessageScanner s(kMax);
+    const std::string empty_frame = Frame("");
+    REQUIRE(empty_frame.size() == 5u);
+    std::string bulk;
+    bulk.reserve(static_cast<size_t>(kCount) * 5u);
+    for (int i = 0; i < kCount; ++i) bulk += empty_frame;
+
+    REQUIRE(Feed(&s, bulk));
+    CHECK(s.buffered_bytes() == static_cast<size_t>(kCount) * 5u);
+    CHECK(s.HasCompleteMessage());
+    CHECK_FALSE(s.HasPartialMessage());
+
+    std::string msg = "nonempty";
+    for (int i = 0; i < kCount; ++i) {
+      REQUIRE(s.Next(&msg));
+      CHECK(msg.empty());
+    }
+    CHECK_FALSE(s.Next(&msg));
+    CHECK(s.buffered_bytes() == 0u);
+    CHECK_FALSE(s.HasPartialMessage());
+  }
+
   // --- EncodeGrpcTimeout ------------------------------------------------------
 
   TEST_CASE("EncodeGrpcTimeout: non-positive timeouts encode as 1n") {

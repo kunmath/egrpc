@@ -1,6 +1,7 @@
 // egrpc — per-RPC call state machine (design §4.3, §5.1, §5.5).
 #include "core/call_state.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
@@ -97,6 +98,52 @@ bool ValidateOutgoingMetadata(const Http2Session::HeaderList& metadata, std::str
   return true;
 }
 
+std::string FormatUserAgent(const std::string& user_agent_prefix) {
+  return user_agent_prefix.empty() ? std::string(kUserAgent) : user_agent_prefix + " " + kUserAgent;
+}
+
+size_t EncodeGrpcTimeoutToBuf(std::chrono::nanoseconds timeout, char out[16]) {
+  constexpr int64_t kMaxDigits = 99999999;
+  const int64_t ns = timeout.count();
+  if (ns <= 0) {
+    out[0] = '1';
+    out[1] = 'n';
+    return 2;
+  }
+  struct Unit {
+    char suffix;
+    int64_t nanos;
+  };
+  static constexpr Unit kUnits[] = {
+      {'n', 1},          {'u', 1000},          {'m', 1000000},
+      {'S', 1000000000}, {'M', 60000000000LL}, {'H', 3600000000000LL},
+  };
+  int64_t value = kMaxDigits;
+  char suffix = 'H';
+  for (const Unit& u : kUnits) {
+    const int64_t v = ns / u.nanos + (ns % u.nanos != 0 ? 1 : 0);
+    if (v <= kMaxDigits) {
+      value = v;
+      suffix = u.suffix;
+      break;
+    }
+  }
+  const int n = std::snprintf(out, 16, "%lld%c", static_cast<long long>(value), suffix);
+  return n > 0 ? static_cast<size_t>(n) : 0;
+}
+
+Http2Session::HeaderList NormalizeOutgoingMetadata(const Http2Session::HeaderList& metadata) {
+  Http2Session::HeaderList out;
+  out.reserve(metadata.size());
+  for (const auto& kv : metadata) {
+    std::string key = AsciiLower(kv.first);
+    if (IsReservedMetadataKey(key)) continue;
+    std::string value = IsBinKey(key) ? Base64Encode(kv.second) : kv.second;
+    out.emplace_back(std::move(key), std::move(value));
+  }
+  return out;
+}
+
 Http2Session::HeaderList BuildRequestHeaders(const std::string& authority,
                                              const std::string& method_path,
                                              std::optional<std::chrono::nanoseconds> timeout,
@@ -152,19 +199,45 @@ Http2Session::HeaderList CallCompletion::InitialMetadataCopy() const {
   return initial_metadata_;
 }
 
-bool CallCompletion::PopMessage(std::string* payload, size_t* wire_bytes) {
+bool CallCompletion::PopMessage(std::string* payload, size_t* wire_bytes, size_t notify_threshold) {
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait(lock, [this] { return !queue_.empty() || done_; });
-  if (queue_.empty()) return false;
-  QueuedMessage msg = std::move(queue_.front());
-  queue_.pop_front();
+  cv_.wait(lock, [this] { return (queue_ && !queue_->empty()) || done_; });
+  if (!queue_ || queue_->empty()) return false;
+  QueuedMessage msg = std::move(queue_->front());
+  queue_->pop_front();
   queued_bytes_ -= msg.wire_bytes;
   *payload = std::move(msg.payload);
-  if (wire_bytes != nullptr) *wire_bytes = msg.wire_bytes;
+  if (wire_bytes != nullptr) {
+    if (notify_threshold == 0) {
+      *wire_bytes = msg.wire_bytes + unreported_consumed_bytes_;
+      unreported_consumed_bytes_ = 0;
+      scanner_stalled_ = false;
+      credit_wanted_ = false;
+    } else {
+      unreported_consumed_bytes_ += msg.wire_bytes;
+      const bool stall_ready =
+          scanner_stalled_ && (queue_->empty() || (queue_->size() <= stall_low_water_msgs_ &&
+                                                   queued_bytes_ <= stall_low_water_bytes_));
+      if (credit_wanted_ || stall_ready || unreported_consumed_bytes_ >= notify_threshold) {
+        *wire_bytes = unreported_consumed_bytes_;
+        unreported_consumed_bytes_ = 0;
+        if (stall_ready) scanner_stalled_ = false;
+        credit_wanted_ = false;
+      } else {
+        *wire_bytes = 0;
+      }
+    }
+  }
   return true;
 }
 
 const CallCompletion::Result& CallCompletion::Wait() {
+  std::unique_lock<std::mutex> lock(mu_);
+  cv_.wait(lock, [this] { return done_; });
+  return result_;
+}
+
+CallCompletion::Result& CallCompletion::WaitMutable() {
   std::unique_lock<std::mutex> lock(mu_);
   cv_.wait(lock, [this] { return done_; });
   return result_;
@@ -177,48 +250,103 @@ bool CallCompletion::is_done() const {
 
 void CallCompletion::DiscardQueued() {
   std::lock_guard<std::mutex> lock(mu_);
-  queue_.clear();
+  if (queue_) queue_->clear();
   queued_bytes_ = 0;
 }
 
 void CallCompletion::DeliverInitialMetadata(Http2Session::HeaderList metadata) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (done_ || initial_metadata_ready_) return;
-  initial_metadata_ = std::move(metadata);
-  initial_metadata_ready_ = true;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (done_ || initial_metadata_ready_) return;
+    initial_metadata_ = std::move(metadata);
+    initial_metadata_ready_ = true;
+  }
   cv_.notify_all();
 }
 
 bool CallCompletion::CanAcceptMessage(size_t next_wire_bytes, size_t max_queued_messages,
                                       size_t max_queued_bytes) const {
   std::lock_guard<std::mutex> lock(mu_);
-  if (queue_.empty()) return true;
-  if (queue_.size() >= max_queued_messages) return false;
+  if (!queue_ || queue_->empty()) return true;
+  if (queue_->size() >= max_queued_messages) return false;
   return next_wire_bytes <= max_queued_bytes && queued_bytes_ <= max_queued_bytes - next_wire_bytes;
 }
 
-std::pair<size_t, size_t> CallCompletion::PushMessage(std::string payload, size_t wire_bytes) {
+bool CallCompletion::TryPushMessage(std::string* payload, size_t wire_bytes,
+                                    size_t max_queued_messages, size_t max_queued_bytes,
+                                    std::pair<size_t, size_t>* depth_out) {
+  bool should_notify = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const size_t qsize = queue_ ? queue_->size() : 0;
+    if (done_) {
+      if (depth_out != nullptr) *depth_out = {qsize, queued_bytes_};
+      return true;
+    }
+    const bool was_empty = (qsize == 0);
+    const bool can_accept =
+        was_empty || (qsize < max_queued_messages && wire_bytes <= max_queued_bytes &&
+                      queued_bytes_ <= max_queued_bytes - wire_bytes);
+    if (!can_accept) {
+      scanner_stalled_ = true;
+      stall_low_water_msgs_ = max_queued_messages / 2;
+      stall_low_water_bytes_ = max_queued_bytes / 2;
+      return false;
+    }
+    if (!queue_) queue_ = std::make_unique<std::deque<QueuedMessage>>();
+    queue_->push_back({std::move(*payload), wire_bytes});
+    queued_bytes_ += wire_bytes;
+    if (depth_out != nullptr) *depth_out = {queue_->size(), queued_bytes_};
+    should_notify = was_empty;
+  }
+  if (should_notify) cv_.notify_one();
+  return true;
+}
+
+size_t CallCompletion::PullConsumedBytes(bool mark_wakeup_if_zero) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (done_) return {queue_.size(), queued_bytes_};
-  queue_.push_back({std::move(payload), wire_bytes});
-  queued_bytes_ += wire_bytes;
-  const std::pair<size_t, size_t> depth{queue_.size(), queued_bytes_};
-  cv_.notify_all();
+  const size_t bytes = unreported_consumed_bytes_;
+  unreported_consumed_bytes_ = 0;
+  if (bytes == 0 && mark_wakeup_if_zero) credit_wanted_ = true;
+  return bytes;
+}
+
+void CallCompletion::MarkReadWakeupNeeded() {
+  std::lock_guard<std::mutex> lock(mu_);
+  credit_wanted_ = true;
+}
+
+std::pair<size_t, size_t> CallCompletion::PushMessage(std::string payload, size_t wire_bytes) {
+  std::pair<size_t, size_t> depth;
+  bool should_notify = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (done_) return {queue_ ? queue_->size() : 0, queued_bytes_};
+    const bool was_empty = !queue_ || queue_->empty();
+    if (!queue_) queue_ = std::make_unique<std::deque<QueuedMessage>>();
+    queue_->push_back({std::move(payload), wire_bytes});
+    queued_bytes_ += wire_bytes;
+    depth = {queue_->size(), queued_bytes_};
+    should_notify = was_empty;
+  }
+  if (should_notify) cv_.notify_one();
   return depth;
 }
 
 void CallCompletion::Close(Result result, bool discard_queued) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (done_) return;
-  if (discard_queued) {
-    queue_.clear();
-    queued_bytes_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (done_) return;
+    if (discard_queued) {
+      if (queue_) queue_->clear();
+      queued_bytes_ = 0;
+    }
+    result_ = std::move(result);
+    if (result_.initial_metadata.empty() && initial_metadata_ready_) {
+      result_.initial_metadata = initial_metadata_;
+    }
+    done_ = true;
   }
-  result_ = std::move(result);
-  if (result_.initial_metadata.empty() && initial_metadata_ready_) {
-    result_.initial_metadata = initial_metadata_;
-  }
-  done_ = true;
   cv_.notify_all();
 }
 
@@ -226,11 +354,13 @@ void CallCompletion::Close(Result result, bool discard_queued) {
 
 CallState::CallState(size_t max_receive_message_size, CallMode mode,
                      std::shared_ptr<CallCompletion> completion, size_t max_queued_messages,
-                     size_t max_queued_bytes, Hooks hooks)
+                     size_t max_queued_bytes, Hooks hooks, Listener* listener, uint64_t call_id)
     : mode_(mode),
       max_queued_messages_(max_queued_messages),
       max_queued_bytes_(max_queued_bytes),
       hooks_(std::move(hooks)),
+      listener_(listener),
+      call_id_(call_id),
       completion_(completion ? std::move(completion) : std::make_shared<CallCompletion>()),
       scanner_(max_receive_message_size) {}
 
@@ -262,11 +392,19 @@ void CallState::OnResponseHeaders(Http2Session::HeaderList headers, bool end_str
       continue;
     }
     if (h.first == "content-type") {
-      content_type_ = h.second;
+      content_type_is_grpc_ = IsGrpcContentType(h.second);
+      content_type_ = std::move(h.second);
       continue;
     }
     if (end_stream && h.first == "grpc-status") {
-      grpc_status_raw_ = std::move(h.second);
+      has_grpc_status_ = true;
+      StatusCode parsed = StatusCode::kUnknown;
+      grpc_status_valid_ = ParseGrpcStatus(h.second, &parsed);
+      if (grpc_status_valid_) {
+        grpc_status_code_ = parsed;
+      } else {
+        grpc_status_raw_ = std::move(h.second);
+      }
       continue;
     }
     if (end_stream && h.first == "grpc-message") {
@@ -275,11 +413,50 @@ void CallState::OnResponseHeaders(Http2Session::HeaderList headers, bool end_str
     }
     metadata.emplace_back(std::move(h));
   }
-  if (!end_stream && http_status_ == 200 && IsGrpcContentType(content_type_)) {
+  if (!end_stream && http_status_ == 200 && content_type_is_grpc_) {
     completion_->DeliverInitialMetadata(std::move(initial_metadata));
   }
   // Final status is computed at OnClose, which nghttp2 fires right after an
   // END_STREAM HEADERS — no completion signal here.
+}
+
+void CallState::OnParsedResponseHeaders(Http2Session::ParsedHeaders&& headers, bool end_stream) {
+  if (state_ == State::kClosed) return;
+  for (const auto& h : headers.metadata) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
+  state_ = State::kOpen;
+  saw_initial_headers_ = true;
+  http_status_ = headers.http_status;
+  if (headers.has_content_type) {
+    content_type_is_grpc_ = headers.content_type_is_grpc;
+    if (!content_type_is_grpc_) content_type_ = std::move(headers.content_type_raw);
+  }
+  if (end_stream) {
+    if (headers.has_grpc_status) {
+      has_grpc_status_ = true;
+      grpc_status_valid_ = headers.grpc_status_valid;
+      grpc_status_code_ = static_cast<StatusCode>(headers.grpc_status_code);
+      if (!grpc_status_valid_) grpc_status_raw_ = std::move(headers.grpc_status_raw);
+    }
+    if (!headers.grpc_message_raw.empty()) {
+      grpc_message_raw_ = std::move(headers.grpc_message_raw);
+    }
+    if (!headers.metadata.empty()) {
+      if (trailing_metadata_.empty()) {
+        trailing_metadata_ = std::move(headers.metadata);
+      } else {
+        for (auto& h : headers.metadata) trailing_metadata_.emplace_back(std::move(h));
+      }
+    }
+    return;
+  }
+  if (http_status_ == 200 && content_type_is_grpc_) {
+    completion_->DeliverInitialMetadata(std::move(headers.metadata));
+  }
 }
 
 size_t CallState::OnData(const uint8_t* data, size_t len) {
@@ -289,11 +466,15 @@ size_t CallState::OnData(const uint8_t* data, size_t len) {
   // the raw body does not poison scanner_ and mask the §5.5 HTTP status code,
   // and report the ignored byte count so manual-flow streams return credit and
   // drain to END_STREAM instead of stalling.
-  if (saw_initial_headers_ && (http_status_ != 200 || !IsGrpcContentType(content_type_))) {
+  if (saw_initial_headers_ && (http_status_ != 200 || !content_type_is_grpc_)) {
     return len;
   }
   if (!scanner_.Feed(data, len)) {
-    if (hooks_.on_reassembly_bytes) hooks_.on_reassembly_bytes(scanner_.buffered_bytes());
+    if (listener_ != nullptr) {
+      listener_->OnCallReassemblyBytes(scanner_.buffered_bytes());
+    } else if (hooks_.on_reassembly_bytes) {
+      hooks_.on_reassembly_bytes(scanner_.buffered_bytes());
+    }
     // Framing violation (compressed flag or oversize message): fail the call
     // immediately rather than waiting for the server to close, discard any
     // queued messages, and tell the channel to send RST_STREAM(CANCEL) once
@@ -302,10 +483,18 @@ size_t CallState::OnData(const uint8_t* data, size_t len) {
     if (!TryPreemptTerminal()) {
       FinalizeAndClose(/*http2_error_code=*/0, /*discard_queued=*/true);
     }
-    if (hooks_.on_protocol_error) hooks_.on_protocol_error();
+    if (listener_ != nullptr) {
+      listener_->OnCallProtocolError(call_id_);
+    } else if (hooks_.on_protocol_error) {
+      hooks_.on_protocol_error();
+    }
     return 0;
   }
-  if (hooks_.on_reassembly_bytes) hooks_.on_reassembly_bytes(scanner_.buffered_bytes());
+  if (listener_ != nullptr) {
+    listener_->OnCallReassemblyBytes(scanner_.buffered_bytes());
+  } else if (hooks_.on_reassembly_bytes) {
+    hooks_.on_reassembly_bytes(scanner_.buffered_bytes());
+  }
   DrainScannerToQueue();
   return 0;
 }
@@ -319,13 +508,16 @@ void CallState::DrainScannerToQueue() {
     }
     return;
   }
-  size_t next_wire_bytes = 0;
-  while (scanner_.PeekNextWireBytes(&next_wire_bytes) &&
-         completion_->CanAcceptMessage(next_wire_bytes, max_queued_messages_, max_queued_bytes_) &&
-         scanner_.Next(&message)) {
-    const size_t wire_bytes = 5 + message.size();
-    const auto depth = completion_->PushMessage(std::move(message), wire_bytes);
-    if (hooks_.on_queue_depth) hooks_.on_queue_depth(depth.first, depth.second);
+  std::pair<size_t, size_t> depth{};
+  while (scanner_.ConsumeIf([&](std::string* payload, size_t wire_bytes) {
+    return completion_->TryPushMessage(payload, wire_bytes, max_queued_messages_, max_queued_bytes_,
+                                       &depth);
+  })) {
+    if (listener_ != nullptr) {
+      listener_->OnCallQueueDepth(depth.first, depth.second);
+    } else if (hooks_.on_queue_depth) {
+      hooks_.on_queue_depth(depth.first, depth.second);
+    }
   }
   if (wire_closed_ && !scanner_.HasCompleteMessage()) {
     FinalizeAndClose(wire_close_error_code_, /*discard_queued=*/false);
@@ -348,7 +540,14 @@ void CallState::OnTrailers(Http2Session::HeaderList trailers) {
   for (auto& h : trailers) {
     if (!h.first.empty() && h.first[0] == ':') continue;
     if (h.first == "grpc-status") {
-      grpc_status_raw_ = std::move(h.second);
+      has_grpc_status_ = true;
+      StatusCode parsed = StatusCode::kUnknown;
+      grpc_status_valid_ = ParseGrpcStatus(h.second, &parsed);
+      if (grpc_status_valid_) {
+        grpc_status_code_ = parsed;
+      } else {
+        grpc_status_raw_ = std::move(h.second);
+      }
       continue;
     }
     if (h.first == "grpc-message") {
@@ -359,12 +558,42 @@ void CallState::OnTrailers(Http2Session::HeaderList trailers) {
   }
 }
 
+void CallState::OnParsedTrailers(Http2Session::ParsedHeaders&& trailers) {
+  if (state_ == State::kClosed) return;
+  for (const auto& h : trailers.metadata) {
+    if (IsBinKey(h.first) && !IsValidBinHeaderValue(h.second)) {
+      OnMalformedBinaryMetadata(h.first);
+      return;
+    }
+  }
+  if (trailers.has_grpc_status) {
+    has_grpc_status_ = true;
+    grpc_status_valid_ = trailers.grpc_status_valid;
+    grpc_status_code_ = static_cast<StatusCode>(trailers.grpc_status_code);
+    if (!grpc_status_valid_) grpc_status_raw_ = std::move(trailers.grpc_status_raw);
+  }
+  if (!trailers.grpc_message_raw.empty()) {
+    grpc_message_raw_ = std::move(trailers.grpc_message_raw);
+  }
+  if (!trailers.metadata.empty()) {
+    if (trailing_metadata_.empty()) {
+      trailing_metadata_ = std::move(trailers.metadata);
+    } else {
+      for (auto& h : trailers.metadata) trailing_metadata_.emplace_back(std::move(h));
+    }
+  }
+}
+
 void CallState::OnMalformedBinaryMetadata(const std::string& key) {
   if (state_ == State::kClosed) return;
   if (!TryPreemptTerminal()) {
     FailLocal(StatusCode::kInternal, "illegal base64 encoding in metadata \"" + key + "\"");
   }
-  if (hooks_.on_protocol_error) hooks_.on_protocol_error();
+  if (listener_ != nullptr) {
+    listener_->OnCallProtocolError(call_id_);
+  } else if (hooks_.on_protocol_error) {
+    hooks_.on_protocol_error();
+  }
 }
 
 void CallState::OnMetadataTooLarge() {
@@ -372,7 +601,11 @@ void CallState::OnMetadataTooLarge() {
   if (!TryPreemptTerminal()) {
     FailLocal(StatusCode::kResourceExhausted, "received metadata size exceeds limit");
   }
-  if (hooks_.on_protocol_error) hooks_.on_protocol_error();
+  if (listener_ != nullptr) {
+    listener_->OnCallProtocolError(call_id_);
+  } else if (hooks_.on_protocol_error) {
+    hooks_.on_protocol_error();
+  }
 }
 
 void CallState::OnClose(uint32_t http2_error_code) {
@@ -426,16 +659,16 @@ void CallState::FinalizeAndClose(uint32_t http2_error_code, bool discard_queued)
     result.code = scanner_.error_code();
     result.message = scanner_.error();
     result.origin = StatusOrigin::kLocal;
-  } else if (grpc_status_raw_.has_value()) {
+  } else if (has_grpc_status_) {
     // Trailers carrying grpc-status win over everything else (§5.5).
-    StatusCode code;
-    if (!ParseGrpcStatus(*grpc_status_raw_, &code)) {
+    if (!grpc_status_valid_) {
       // Upstream maps an unparseable grpc-status to UNKNOWN, not INTERNAL.
       result.code = StatusCode::kUnknown;
-      result.message = "malformed grpc-status trailer: \"" + *grpc_status_raw_ + "\"";
+      result.message = "malformed grpc-status trailer: \"" + grpc_status_raw_ + "\"";
     } else {
+      const StatusCode code = grpc_status_code_;
       result.code = code;
-      result.message = PercentDecode(grpc_message_raw_);
+      if (!grpc_message_raw_.empty()) result.message = PercentDecode(grpc_message_raw_);
       if (code == StatusCode::kOk) {
         if (scanner_.HasPartialMessage()) {
           result.code = StatusCode::kInternal;
@@ -465,7 +698,7 @@ void CallState::FinalizeAndClose(uint32_t http2_error_code, bool discard_queued)
     // RST_STREAM(CANCEL), matching upstream and the M3 §5.5 contract).
     result.code = HttpStatusToGrpcCode(http_status_);
     result.message = "unexpected HTTP status " + std::to_string(http_status_);
-  } else if (saw_initial_headers_ && !IsGrpcContentType(content_type_)) {
+  } else if (saw_initial_headers_ && !content_type_is_grpc_) {
     // http-grpc-status-mapping.md: no grpc-status and a non-gRPC
     // content-type falls back to the HTTP status mapping, where 200 → UNKNOWN.
     result.code = StatusCode::kUnknown;

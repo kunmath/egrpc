@@ -1,7 +1,9 @@
 // egrpc — gRPC wire-format helpers (design §5.1, §5.5). See grpc_wire.h.
 #include "core/grpc_wire.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <limits>
 
 namespace egrpc {
@@ -12,11 +14,9 @@ namespace {
 // grpc-timeout values must fit 8 decimal digits (§5.1).
 constexpr int64_t kMaxTimeoutDigitsValue = 99999999;
 
-uint32_t ReadBigEndian32(const char* p) {
-  return (static_cast<uint32_t>(static_cast<uint8_t>(p[0])) << 24) |
-         (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 16) |
-         (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 8) |
-         static_cast<uint32_t>(static_cast<uint8_t>(p[3]));
+uint32_t ReadBigEndian32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
 
 int HexDigit(char c) {
@@ -88,86 +88,189 @@ void AppendGrpcFramePrefix(size_t payload_len, std::string* out) {
 GrpcMessageScanner::GrpcMessageScanner(size_t max_message_size)
     : max_message_size_(max_message_size) {}
 
+bool GrpcMessageScanner::ValidateHeader(uint8_t flag, uint32_t msg_len) {
+  if (flag == 1) {
+    failed_ = true;
+    error_code_ = StatusCode::kInternal;
+    error_ = "compressed message received but compression is not supported";
+    return false;
+  }
+  if (flag != 0) {
+    failed_ = true;
+    error_code_ = StatusCode::kInternal;
+    error_ = "malformed gRPC message: invalid compressed flag " + std::to_string(flag);
+    return false;
+  }
+  if (msg_len > max_message_size_) {
+    failed_ = true;
+    error_code_ = StatusCode::kResourceExhausted;
+    error_ = "received message of " + std::to_string(msg_len) +
+             " bytes exceeds max_receive_message_size (" + std::to_string(max_message_size_) + ")";
+    return false;
+  }
+  return true;
+}
+
 bool GrpcMessageScanner::Feed(const uint8_t* data, size_t len) {
   if (failed_) return false;
-  if (len > 0) {
-    buf_.append(reinterpret_cast<const char*>(data), len);
+  size_t offset = 0;
+
+  // Phase A: fast path when no completed message is waiting (raw_tail_ is empty).
+  if (!has_first_ && offset < len) {
+    if (hdr_len_ == 0 && len - offset >= 5) {
+      const uint8_t flag = data[offset];
+      const uint32_t msg_len = ReadBigEndian32(data + offset + 1);
+      if (!ValidateHeader(flag, msg_len)) return false;
+      offset += 5;
+      if (len - offset >= static_cast<size_t>(msg_len)) {
+        // Entire message fits in this chunk: single copy straight into slot.
+        first_completed_.assign(reinterpret_cast<const char*>(data + offset), msg_len);
+        has_first_ = true;
+        buffered_bytes_ += 5 + static_cast<size_t>(msg_len);
+        offset += msg_len;
+      } else {
+        // Multi-chunk message: cap initial reserve so a 5-byte prefix alone
+        // cannot trigger multi-megabyte allocation before payload arrives.
+        hdr_len_ = 5;
+        expected_len_ = msg_len;
+        current_msg_.clear();
+        current_msg_.reserve(std::min<size_t>(msg_len, kMaxInitialReserve));
+        const size_t take = len - offset;
+        if (take > 0) {
+          current_msg_.append(reinterpret_cast<const char*>(data + offset), take);
+        }
+        buffered_bytes_ += 5 + take;
+        return true;
+      }
+    } else if (hdr_len_ < 5) {
+      const size_t need = 5 - hdr_len_;
+      const size_t take = std::min(need, len - offset);
+      std::memcpy(hdr_ + hdr_len_, data + offset, take);
+      hdr_len_ += take;
+      buffered_bytes_ += take;
+      offset += take;
+      if (hdr_len_ < 5) return true;
+
+      const uint8_t flag = hdr_[0];
+      const uint32_t msg_len = ReadBigEndian32(hdr_ + 1);
+      if (!ValidateHeader(flag, msg_len)) return false;
+      if (msg_len == 0) {
+        first_completed_.clear();
+        has_first_ = true;
+        hdr_len_ = 0;
+        expected_len_ = 0;
+      } else {
+        expected_len_ = msg_len;
+        current_msg_.clear();
+        current_msg_.reserve(std::min<size_t>(msg_len, kMaxInitialReserve));
+      }
+    }
+
+    if (!has_first_ && hdr_len_ == 5 && offset < len) {
+      const size_t need = static_cast<size_t>(expected_len_) - current_msg_.size();
+      const size_t take = std::min(need, len - offset);
+      current_msg_.append(reinterpret_cast<const char*>(data + offset), take);
+      buffered_bytes_ += take;
+      offset += take;
+      if (current_msg_.size() == static_cast<size_t>(expected_len_)) {
+        first_completed_ = std::move(current_msg_);
+        current_msg_.clear();
+        has_first_ = true;
+        hdr_len_ = 0;
+        expected_len_ = 0;
+      }
+    }
   }
 
-  // Validate prefixes starting from validated_pos_ (never rescanning complete
-  // frames already validated on earlier chunks), so oversize/compressed frames
-  // are rejected before their payload is buffered in O(N) total time.
-  size_t offset = (validated_pos_ > pos_) ? validated_pos_ : pos_;
-  while (buf_.size() - offset >= 5) {
-    const uint8_t flag = static_cast<uint8_t>(buf_[offset]);
-    const uint32_t msg_len = ReadBigEndian32(buf_.data() + offset + 1);
-    if (flag == 1) {
-      failed_ = true;
-      error_code_ = StatusCode::kInternal;
-      error_ = "compressed message received but compression is not supported";
-      return false;
+  // Phase B: backlog bytes (has_first_ is already populated). Retain raw wire
+  // bytes compactly in raw_tail_ without materializing per-message std::strings,
+  // validating prefixes incrementally in O(N) total time.
+  if (offset < len) {
+    const size_t rem = len - offset;
+    raw_tail_.append(reinterpret_cast<const char*>(data + offset), rem);
+    buffered_bytes_ += rem;
+
+    size_t v = (raw_validated_ > raw_pos_) ? raw_validated_ : raw_pos_;
+    while (raw_tail_.size() - v >= 5) {
+      const uint8_t flag = static_cast<uint8_t>(raw_tail_[v]);
+      const uint32_t msg_len =
+          ReadBigEndian32(reinterpret_cast<const uint8_t*>(raw_tail_.data() + v + 1));
+      if (!ValidateHeader(flag, msg_len)) return false;
+      if (raw_tail_.size() - v - 5 < static_cast<size_t>(msg_len)) break;
+      v += 5 + static_cast<size_t>(msg_len);
     }
-    if (flag != 0) {
-      failed_ = true;
-      error_code_ = StatusCode::kInternal;
-      error_ = "malformed gRPC message: invalid compressed flag " + std::to_string(flag);
-      return false;
-    }
-    if (msg_len > max_message_size_) {
-      failed_ = true;
-      error_code_ = StatusCode::kResourceExhausted;
-      error_ = "received message of " + std::to_string(msg_len) +
-               " bytes exceeds max_receive_message_size (" + std::to_string(max_message_size_) +
-               ")";
-      return false;
-    }
-    if (buf_.size() - offset - 5 < static_cast<size_t>(msg_len)) break;
-    offset += 5 + static_cast<size_t>(msg_len);
+    raw_validated_ = v;
   }
-  validated_pos_ = offset;
   return true;
+}
+
+void GrpcMessageScanner::PromoteFromRawTail() {
+  has_first_ = false;
+  if (raw_pos_ >= raw_tail_.size()) return;
+
+  const size_t avail = raw_tail_.size() - raw_pos_;
+  if (avail >= 5) {
+    const uint32_t msg_len =
+        ReadBigEndian32(reinterpret_cast<const uint8_t*>(raw_tail_.data() + raw_pos_ + 1));
+    if (avail - 5 >= static_cast<size_t>(msg_len)) {
+      first_completed_.assign(raw_tail_, raw_pos_ + 5, msg_len);
+      has_first_ = true;
+      raw_pos_ += 5 + static_cast<size_t>(msg_len);
+      if (raw_validated_ < raw_pos_) raw_validated_ = raw_pos_;
+
+      if (raw_pos_ == raw_tail_.size()) {
+        raw_tail_.clear();
+        raw_pos_ = 0;
+        raw_validated_ = 0;
+      } else if (raw_pos_ >= 65536 && raw_pos_ >= raw_tail_.size() / 2) {
+        raw_tail_.erase(0, raw_pos_);
+        raw_validated_ = (raw_validated_ > raw_pos_) ? (raw_validated_ - raw_pos_) : 0;
+        raw_pos_ = 0;
+      }
+      return;
+    }
+  }
+
+  // Only a trailing partial frame remains in raw_tail_: move it into the active
+  // header/payload fields so the fast path resumes cleanly on the next Feed().
+  if (avail < 5) {
+    std::memcpy(hdr_, raw_tail_.data() + raw_pos_, avail);
+    hdr_len_ = avail;
+    expected_len_ = 0;
+  } else {
+    std::memcpy(hdr_, raw_tail_.data() + raw_pos_, 5);
+    hdr_len_ = 5;
+    expected_len_ = ReadBigEndian32(hdr_ + 1);
+    current_msg_.clear();
+    current_msg_.reserve(std::min<size_t>(expected_len_, kMaxInitialReserve));
+    if (avail > 5) {
+      current_msg_.append(raw_tail_.data() + raw_pos_ + 5, avail - 5);
+    }
+  }
+  raw_tail_.clear();
+  raw_pos_ = 0;
+  raw_validated_ = 0;
 }
 
 bool GrpcMessageScanner::Next(std::string* message) {
-  if (failed_) return false;
-  const size_t available = buf_.size() - pos_;
-  if (available < 5) return false;
-  const uint32_t msg_len = ReadBigEndian32(buf_.data() + pos_ + 1);
-  if (available - 5 < static_cast<size_t>(msg_len)) return false;
-
-  message->assign(buf_, pos_ + 5, msg_len);
-  pos_ += 5 + static_cast<size_t>(msg_len);
-  if (validated_pos_ < pos_) validated_pos_ = pos_;
-
-  if (pos_ == buf_.size()) {
-    buf_.clear();
-    pos_ = 0;
-    validated_pos_ = 0;
-  } else if (pos_ >= 65536 && pos_ >= buf_.size() / 2) {
-    buf_.erase(0, pos_);
-    validated_pos_ = (validated_pos_ > pos_) ? (validated_pos_ - pos_) : 0;
-    pos_ = 0;
-  }
+  if (failed_ || !has_first_) return false;
+  *message = std::move(first_completed_);
+  first_completed_.clear();
+  buffered_bytes_ -= 5 + message->size();
+  PromoteFromRawTail();
   return true;
 }
 
-bool GrpcMessageScanner::HasCompleteMessage() const {
-  size_t wire_bytes = 0;
-  return PeekNextWireBytes(&wire_bytes);
-}
+bool GrpcMessageScanner::HasCompleteMessage() const { return !failed_ && has_first_; }
 
 bool GrpcMessageScanner::PeekNextWireBytes(size_t* wire_bytes) const {
-  if (failed_) return false;
-  const size_t available = buf_.size() - pos_;
-  if (available < 5) return false;
-  const uint32_t msg_len = ReadBigEndian32(buf_.data() + pos_ + 1);
-  if (available - 5 < static_cast<size_t>(msg_len)) return false;
-  *wire_bytes = 5 + static_cast<size_t>(msg_len);
+  if (failed_ || !has_first_) return false;
+  *wire_bytes = 5 + first_completed_.size();
   return true;
 }
 
 bool GrpcMessageScanner::HasPartialMessage() const {
-  return !failed_ && buf_.size() > validated_pos_;
+  return !failed_ && (hdr_len_ > 0 || raw_tail_.size() > raw_validated_);
 }
 
 std::string EncodeGrpcTimeout(std::chrono::nanoseconds timeout) {

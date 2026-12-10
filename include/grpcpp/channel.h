@@ -47,6 +47,7 @@ class Channel final : public ChannelInterface {
   // WaitForStateChange() simply waits out the deadline, exactly like
   // upstream's lame channels. Watching a SHUTDOWN channel fails at once.
   grpc_connectivity_state GetState(bool try_to_connect) override;
+  Channel* egrpc_as_channel() override { return this; }
 
   // --- egrpc shim internal, not upstream API -------------------------------
   // The funnel BlockingUnaryCall ends in: sends the context's metadata and
@@ -55,11 +56,16 @@ class Channel final : public ChannelInterface {
   // CallCompletion::Wait; the EventThread owns everything else).
   Status BlockingUnaryCallShim(const internal::RpcMethod& method, ClientContext* context,
                                const std::string& request, std::string* response);
+  Status BlockingUnaryCallShim(const internal::RpcMethod& method, ClientContext* context,
+                               std::string&& request, std::string* response, bool already_framed);
 
   // The funnel ClientReaderFactory ends in: starts a server-streaming RPC
   // and returns the opaque byte-level stream driver.
   std::unique_ptr<internal::ClientStreamRaw> StartServerStreamShim(
       const internal::RpcMethod& method, ClientContext* context, const std::string& request);
+  std::unique_ptr<internal::ClientStreamRaw> StartServerStreamShim(
+      const internal::RpcMethod& method, ClientContext* context, std::string&& request,
+      bool already_framed);
 
   // Internal factories used by CreateChannel (src/api/create_channel.cc).
   // A "lame" channel has no transport and fails every call with

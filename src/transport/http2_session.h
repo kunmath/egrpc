@@ -92,6 +92,54 @@ class Http2Session {
   using Header = std::pair<std::string, std::string>;
   using HeaderList = std::vector<Header>;
 
+  // Pre-parsed response HEADERS / trailers for the zero-alloc delegate path.
+  // Standard HTTP/2 & gRPC headers (:status, content-type, grpc-status,
+  // grpc-message) are parsed directly from nghttp2's callback pointers without
+  // allocating std::strings on the happy path; only custom metadata lands in
+  // `metadata`.
+  struct ParsedHeaders {
+    int http_status = 0;  // :status (0 = absent)
+    bool has_content_type = false;
+    bool content_type_is_grpc = false;
+    std::string content_type_raw;  // set only when !content_type_is_grpc
+    bool has_grpc_status = false;
+    bool grpc_status_valid = false;
+    int grpc_status_code = 0;
+    std::string grpc_status_raw;   // set only when !grpc_status_valid
+    std::string grpc_message_raw;  // set only when non-empty
+    HeaderList metadata;
+  };
+
+  // Zero-alloc request header bundle for SubmitGrpcRequest(). Pointers marked
+  // static/channel-lifetime must remain valid until Http2Session is destroyed
+  // (used with NGHTTP2_NV_FLAG_NO_COPY_*).
+  struct GrpcRequestHeaders {
+    const std::string* authority = nullptr;
+    bool authority_is_channel_lifetime = false;
+    const std::string* method_path = nullptr;
+    const std::string* user_agent = nullptr;  // channel lifetime
+    const char* timeout_data = nullptr;       // optional; copied by nghttp2
+    size_t timeout_len = 0;
+    const HeaderList* extra_metadata = nullptr;  // optional raw caller metadata
+  };
+
+  // Session-level delegate receiving per-stream callbacks via an opaque
+  // `user_ctx` pointer (e.g. CallState*), avoiding per-stream std::function
+  // allocations and map lookups on the hot path.
+  class StreamDelegate {
+   public:
+    virtual ~StreamDelegate() = default;
+    virtual void OnStreamResponseHeaders(void* ctx, ParsedHeaders&& headers, bool end_stream) = 0;
+    virtual void OnStreamTrailers(void* ctx, ParsedHeaders&& trailers) = 0;
+    virtual void OnStreamData(void* ctx, const uint8_t* data, size_t len) = 0;
+    virtual void OnStreamResponseEndStream(void* ctx) = 0;
+    virtual void OnStreamPeerReset(void* ctx, uint32_t error_code) = 0;
+    virtual void OnStreamMetadataTooLarge(void* ctx) = 0;
+    virtual size_t OnStreamPullCredit(void* ctx, bool mark_wakeup_if_zero) = 0;
+    virtual void OnStreamMarkCreditWanted(void* ctx) = 0;
+    virtual void OnStreamClose(void* ctx, uint32_t error_code) = 0;
+  };
+
   // Response-side events for one stream. All callbacks fire on the owning
   // thread from inside ReceiveBytes(); they may not call back into the
   // session (single-threaded byte machine, §4.2 — the owner queues follow-up
@@ -116,6 +164,15 @@ class Http2Session {
     // A received HEADERS block exceeded max_header_list_size; the excess was
     // discarded. The owner should fail the call and reset the stream.
     std::function<void()> on_metadata_too_large;
+    // Called on the EventThread when a manual-flow stream's peer window drops
+    // to half or below and needs any unreported consumed bytes pulled from the
+    // caller's completion block (returning pulled bytes, and arming caller
+    // wakeup if the window remains low).
+    std::function<size_t(bool mark_wakeup_if_zero)> on_pull_credit;
+    // Called on the EventThread when the peer window remains at or below half
+    // after pulling credit and sending WINDOW_UPDATE, so the next caller Read()
+    // knows to wake the EventThread.
+    std::function<void()> on_mark_credit_wanted;
     // Stream fully closed. error_code is the HTTP/2 error code
     // (0 = NO_ERROR); fires exactly once, after which no other hook runs.
     // Streams still open when the session is torn down do NOT get on_close —
@@ -187,6 +244,16 @@ class Http2Session {
   // one stalled stream cannot starve sibling calls.
   int32_t SubmitServerStreamRequest(const HeaderList& headers, std::string body, StreamHooks hooks);
 
+  // Zero-alloc gRPC submission path used by ChannelImpl: builds static
+  // nghttp2_nv entries on the stack with NO_COPY flags and routes callbacks
+  // directly to `delegate` with opaque `user_ctx`.
+  int32_t SubmitGrpcRequest(const GrpcRequestHeaders& headers, std::string body,
+                            bool manual_flow_control, StreamDelegate* delegate, void* user_ctx);
+
+  // Detaches delegate/hooks for `stream_id` so subsequent nghttp2 callbacks
+  // become O(1) no-ops after the owner tears down its CallState locally.
+  void DetachStream(int32_t stream_id);
+
   // Returns `bytes` of stream-level flow-control credit for a manual-flow
   // (server-streaming) stream. No-op if the stream is already closed or uses
   // immediate credit. May queue a stream WINDOW_UPDATE into PendingOutput().
@@ -256,14 +323,19 @@ class Http2Session {
   friend struct Impl;
 
   // Per-stream state: the outbound body the data provider reads from, the
-  // header list being accumulated for the current HEADERS frame, and the
-  // owner's hooks. Owned by streams_; freed from the on_stream_close
-  // callback after on_close fires.
+  // header list being accumulated for the current HEADERS frame, and either
+  // the owner's StreamDelegate* + user_ctx (hot path) or StreamHooks (unit
+  // tests). Stored as nghttp2's stream_user_data (O(1) lookup) and linked on
+  // an intrusive list for deterministic cleanup in ~Http2Session().
   struct Stream {
+    int32_t stream_id = 0;
+    StreamDelegate* delegate = nullptr;
+    void* user_ctx = nullptr;
     StreamHooks hooks;
     std::string body;
     size_t body_offset = 0;
-    HeaderList pending_headers;  // filled by on_header, drained on frame end
+    HeaderList pending_headers;  // hooks path only
+    ParsedHeaders parsed;        // delegate path only
     bool manual_flow_control = false;
     bool final_response_headers_seen = false;
     // Decoded size of the HEADERS block being accumulated, and whether it
@@ -274,8 +346,14 @@ class Http2Session {
     // ConsumeStream(). Subtracted from nghttp2's effective recv_data_length to
     // compute exact returnable credit (popped payload + unacked padding).
     size_t unconsumed_payload_bytes = 0;
+    // Intrusive doubly-linked list owned by Http2Session for teardown cleanup.
+    Stream* prev = nullptr;
+    Stream* next = nullptr;
   };
 
+  void LinkStream(Stream* s);
+  void UnlinkStream(Stream* s);
+  Stream* FindStreamById(int32_t stream_id) const;
   int32_t SubmitRequest(const HeaderList& headers, std::string body, StreamHooks hooks,
                         bool manual_flow_control);
   void FlushManualStreamCredit(Stream* stream, int32_t stream_id);
@@ -297,8 +375,8 @@ class Http2Session {
   bool ping_outstanding_ = false;
   uint64_t ping_counter_ = 0;
   uint64_t pings_acked_ = 0;
-  int active_streams_ = 0;  // == streams_.size(); kept as int for keepalive checks
-  std::map<int32_t, std::unique_ptr<Stream>> streams_;
+  int active_streams_ = 0;
+  Stream* streams_head_ = nullptr;
 
   bool draining_ = false;
   bool too_many_pings_ = false;

@@ -26,6 +26,12 @@ Status BlockingUnaryCallRaw(ChannelInterface* channel, const RpcMethod& method,
                             ClientContext* context, const std::string& request,
                             std::string* response);
 
+// Move-enabled variant taking an already gRPC-framed buffer ([0][len][payload])
+// to avoid intermediate copies on the send hot path.
+Status BlockingUnaryCallFramed(ChannelInterface* channel, const RpcMethod& method,
+                               ClientContext* context, std::string&& framed_request,
+                               std::string* response);
+
 // Opaque byte-level server-streaming driver (implemented in src/api/channel.cc).
 class ClientStreamRaw {
  public:
@@ -41,6 +47,11 @@ std::unique_ptr<ClientStreamRaw> StartServerStreamRaw(ChannelInterface* channel,
                                                       const RpcMethod& method,
                                                       ClientContext* context,
                                                       const std::string& request);
+
+std::unique_ptr<ClientStreamRaw> StartServerStreamFramed(ChannelInterface* channel,
+                                                         const RpcMethod& method,
+                                                         ClientContext* context,
+                                                         std::string&& framed_request);
 
 }  // namespace internal
 }  // namespace grpc

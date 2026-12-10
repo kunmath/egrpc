@@ -51,6 +51,11 @@ class EventThread {
   // side-channel (e.g. intrusive TryCancel queue) on Wake().
   void SetWakeupCallback(std::function<void()> cb);
 
+  // Must be called before Start(). Invoked once on the event thread at the end
+  // of a non-empty RunPendingOps() batch (before stopping/final_op) so the
+  // owner can coalesce outbound socket flushes across concurrent Post()s.
+  void SetPostOpsCallback(std::function<void()> cb);
+
   // Any thread; noexcept and allocation-free. Wakes the event loop so
   // SetWakeupCallback runs on the event thread.
   void Wake() noexcept;
@@ -91,9 +96,15 @@ class EventThread {
 
   bool IsOnEventThread() const;
 
+  // Event-thread only: fast check for whether queued ops, side-channel
+  // wakeups (cancels), or due timers need attention so large-I/O loops only
+  // yield when control work is actually waiting.
+  bool HasPendingWork(std::chrono::steady_clock::time_point now);
+
  private:
   static void* ThreadMain(void* arg);
   void Loop();
+  void SignalWake() noexcept;
   // Drains the op queue (and final_op_ if stopping); returns true if a Stop
   // was requested.
   bool RunPendingOps();
@@ -111,8 +122,15 @@ class EventThread {
   bool started_ = false;
   bool joined_ = false;
 
+  // Cross-thread wakeup coalescing: true while the EventThread is awake or an
+  // eventfd notification is already pending, avoiding redundant write() calls.
+  std::atomic<bool> wake_signaled_{true};
+  std::atomic<bool> has_pending_ops_{false};
+  std::atomic<bool> side_channel_pending_{false};
+
   std::function<void()> on_fatal_exit_;  // set before Start(); called on event thread
   std::function<void()> on_wakeup_;      // set before Start(); called on event thread
+  std::function<void()> on_post_ops_;    // set before Start(); called on event thread
 
   pthread_t thread_{};
 
@@ -121,6 +139,8 @@ class EventThread {
   uint64_t watch_generation_ = 0;
   std::function<short()> watched_events_fn_;
   std::function<void(short)> watched_on_ready_;
+  std::vector<std::function<void()>> drain_ops_;
+  std::vector<std::function<void()>> deferred_ops_;
   std::vector<std::function<void()>> next_turn_ops_;
 };
 

@@ -657,8 +657,10 @@ TlsSocket::IoStatus TlsSocket::MapSslError(int ssl_error, int syscall_errno, con
     case SSL_ERROR_WANT_WRITE:
       return IoStatus::kWantWrite;
     case SSL_ERROR_ZERO_RETURN:
+      ERR_clear_error();
       return IoStatus::kEof;
     case SSL_ERROR_SYSCALL:
+      ERR_clear_error();
       error_ = syscall_errno != 0 ? std::string(op) + " failed: " + std::strerror(syscall_errno)
                                   : std::string(op) + " failed: connection closed abruptly by peer";
       return IoStatus::kError;
@@ -674,7 +676,7 @@ TlsSocket::IoStatus TlsSocket::Read(void* buf, size_t len, size_t* n) {
     error_ = "Read on socket that is not connected";
     return IoStatus::kError;
   }
-  ERR_clear_error();
+  if (ERR_peek_error() != 0) ERR_clear_error();
   size_t nread = 0;
   const int rc = SSL_read_ex(ssl_, buf, len, &nread);
   if (rc == 1) {
@@ -691,7 +693,7 @@ TlsSocket::IoStatus TlsSocket::Write(const void* buf, size_t len, size_t* n) {
     error_ = "Write on socket that is not connected";
     return IoStatus::kError;
   }
-  ERR_clear_error();
+  if (ERR_peek_error() != 0) ERR_clear_error();
   size_t nwritten = 0;
   const int rc = SSL_write_ex(ssl_, buf, len, &nwritten);
   if (rc == 1) {

@@ -164,4 +164,29 @@ TEST_SUITE("call_headers") {
     CHECK(hop.code == StatusCode::kInternal);
     CHECK(channel.connect_attempts() == 0u);
   }
+
+  TEST_CASE("CallState: malformed grpc-status in trailers-only and trailers maps to kUnknown") {
+    SUBCASE("trailers-only") {
+      egrpc::internal::CallState call(1024);
+      call.OnSubmitted(1);
+      call.OnResponseHeaders(
+          {{":status", "200"}, {"content-type", "application/grpc"}, {"grpc-status", "abc"}},
+          /*end_stream=*/true);
+      call.OnClose(0);
+      const auto& r = call.Wait();
+      CHECK(r.code == StatusCode::kUnknown);
+      CHECK(r.message.find("malformed grpc-status") != std::string::npos);
+    }
+    SUBCASE("ordinary trailers") {
+      egrpc::internal::CallState call(1024);
+      call.OnSubmitted(1);
+      call.OnResponseHeaders({{":status", "200"}, {"content-type", "application/grpc"}},
+                             /*end_stream=*/false);
+      call.OnTrailers({{"grpc-status", ""}});
+      call.OnClose(0);
+      const auto& r = call.Wait();
+      CHECK(r.code == StatusCode::kUnknown);
+      CHECK(r.message.find("malformed grpc-status") != std::string::npos);
+    }
+  }
 }

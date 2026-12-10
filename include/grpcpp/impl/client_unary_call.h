@@ -30,15 +30,15 @@ Status BlockingUnaryCall(ChannelInterface* channel, const RpcMethod& method, Cli
   static_assert(std::is_base_of<BaseOutputMessage, OutputMessage>::value,
                 "OutputMessage must derive from BaseOutputMessage");
 
-  std::string request_bytes;
-  Status s = SerializationTraits<BaseInputMessage>::Serialize(request, &request_bytes);
+  std::string framed_request;
+  Status s = SerializationTraits<BaseInputMessage>::SerializeFramed(request, &framed_request);
   if (!s.ok()) {
     ClientContextAccess::MarkStatusLocal(context);
     return s;
   }
 
   std::string response_bytes;
-  s = BlockingUnaryCallRaw(channel, method, context, request_bytes, &response_bytes);
+  s = BlockingUnaryCallFramed(channel, method, context, std::move(framed_request), &response_bytes);
   if (!s.ok()) return s;
 
   s = SerializationTraits<BaseOutputMessage>::Deserialize(response_bytes, result);

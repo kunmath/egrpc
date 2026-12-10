@@ -2390,3 +2390,54 @@ TEST_CASE("Http2Session: an outstanding PING keeps its watchdog after the last s
     CHECK_FALSE(client.ping_outstanding());
   }
 }
+
+TEST_CASE("Http2Session: DetachStream prevents callbacks when Terminate flushes unsent stream") {
+  const auto base = Base();
+  Http2Session client({}, {}, base);
+  REQUIRE(client.ok());
+  ServerSession server;
+  Handshake(client, server.s, base);
+
+  struct FailOnCallbackDelegate : Http2Session::StreamDelegate {
+    int callbacks = 0;
+    void OnStreamResponseHeaders(void*, Http2Session::ParsedHeaders&&, bool) override {
+      ++callbacks;
+    }
+    void OnStreamTrailers(void*, Http2Session::ParsedHeaders&&) override { ++callbacks; }
+    void OnStreamData(void*, const uint8_t*, size_t) override { ++callbacks; }
+    void OnStreamResponseEndStream(void*) override { ++callbacks; }
+    void OnStreamPeerReset(void*, uint32_t) override { ++callbacks; }
+    void OnStreamMetadataTooLarge(void*) override { ++callbacks; }
+    size_t OnStreamPullCredit(void*, bool) override { return 0; }
+    void OnStreamMarkCreditWanted(void*) override { ++callbacks; }
+    void OnStreamClose(void* ctx, uint32_t) override {
+      // Would UAF if ctx had been freed without DetachStream().
+      volatile int x = *static_cast<int*>(ctx);
+      (void)x;
+      ++callbacks;
+    }
+  } delegate;
+
+  const std::string auth = "localhost:443";
+  const std::string path = "/test.Svc/Unsent";
+  const std::string ua = "grpc-c++-egrpc/0.1.0";
+  Http2Session::GrpcRequestHeaders req;
+  req.authority = &auth;
+  req.authority_is_channel_lifetime = true;
+  req.method_path = &path;
+  req.user_agent = &ua;
+
+  auto heap_ctx = std::make_unique<int>(42);
+  const int32_t sid = client.SubmitGrpcRequest(req, "hello", /*manual_flow_control=*/false,
+                                               &delegate, heap_ctx.get());
+  REQUIRE(sid > 0);
+  // Simulate FailActiveCalls() during DoShutdown() before request HEADERS were
+  // flushed: detach stream, destroy owner context, then Terminate() + flush.
+  client.DetachStream(sid);
+  heap_ctx.reset();
+  client.Terminate();
+  PumpClientToServer(client, server.s);
+
+  CHECK(delegate.callbacks == 0);
+  CHECK(client.active_streams() == 0);
+}

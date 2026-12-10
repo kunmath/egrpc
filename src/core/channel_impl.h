@@ -99,7 +99,7 @@ struct ChannelOptions {
   size_t event_thread_stack_size = 128 * 1024;
 };
 
-class ChannelImpl {
+class ChannelImpl : private Http2Session::StreamDelegate, private CallState::Listener {
  public:
   // Connectivity FSM (design §4.4).
   enum class ConnectivityState {
@@ -140,7 +140,8 @@ class ChannelImpl {
                        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
                        uint64_t preallocated_id = 0,
                        std::shared_ptr<CallCompletion> prebound_completion = nullptr,
-                       bool wait_for_ready = false, std::string authority_override = {});
+                       bool wait_for_ready = false, std::string authority_override = {},
+                       bool already_framed = false);
 
   // Blocking unary call, safe from any thread. Convenience wrapper over
   // StartCall(CallMode::kUnary, ...) + Wait().
@@ -224,9 +225,37 @@ class ChannelImpl {
     std::string authority;  // empty = channel authority_
   };
 
+  struct ReadConsumedOp {
+    uint64_t call_id = 0;
+    size_t wire_bytes = 0;
+  };
+
+  // --- Http2Session::StreamDelegate (EventThread only) ----------------------
+  void OnStreamResponseHeaders(void* ctx, Http2Session::ParsedHeaders&& headers,
+                               bool end_stream) override;
+  void OnStreamTrailers(void* ctx, Http2Session::ParsedHeaders&& trailers) override;
+  void OnStreamData(void* ctx, const uint8_t* data, size_t len) override;
+  void OnStreamResponseEndStream(void* ctx) override;
+  void OnStreamPeerReset(void* ctx, uint32_t error_code) override;
+  void OnStreamMetadataTooLarge(void* ctx) override;
+  size_t OnStreamPullCredit(void* ctx, bool mark_wakeup_if_zero) override;
+  void OnStreamMarkCreditWanted(void* ctx) override;
+  void OnStreamClose(void* ctx, uint32_t error_code) override;
+
+  // --- CallState::Listener (EventThread only) -------------------------------
+  void OnCallReassemblyBytes(size_t bytes) override;
+  void OnCallQueueDepth(size_t msgs, size_t bytes) override;
+  void OnCallProtocolError(uint64_t call_id) override;
+
   // --- Event-thread only ----------------------------------------------------
+  void DrainWakeupQueues();
   void DrainCancelQueue();
   void ClearCancelQueue();
+  void DrainIncomingQueues();
+  void CloseIncomingQueues(const char* fail_message);
+  void FinishActiveCall(CallState* call, uint32_t error_code, bool from_end_stream);
+  std::unique_ptr<CallState> ExtractActiveCall(uint64_t call_id);
+  CallState* FindActiveCall(uint64_t call_id);
   void HandleNewCall(PendingCall pc);
   void HandleCancelCall(uint64_t call_id);
   void HandleReadConsumed(uint64_t call_id, size_t wire_bytes);
@@ -283,6 +312,7 @@ class ChannelImpl {
   // turn (safe to call from inside nghttp2 callbacks such as on_close).
   void SchedulePumpPendingCalls();
   void FlushOutput();
+  void FlushAfterOps();
   void DrainSocket();
   void RearmKeepalive();
   // Client idle timeout (options_.client_idle_timeout), armed while READY.
@@ -305,9 +335,10 @@ class ChannelImpl {
   const std::string host_;
   const uint16_t port_;
   const std::string authority_;  // host:port (§5.1)
+  const std::string user_agent_;
   // host:port as given (IPv6 bracketed): a call's peer() until it is
   // submitted on a connection, like upstream's fallback to the target.
-  const std::string target_;
+  const std::shared_ptr<const std::string> target_;
   const TlsConfig tls_;
   const ChannelOptions options_;
   const size_t effective_max_receive_message_size_;
@@ -328,6 +359,14 @@ class ChannelImpl {
   std::mutex cancel_mu_;
   bool cancel_closed_ = false;
   std::shared_ptr<CallCompletion> cancel_head_;
+  // MPSC allocation-free submission queues for StartCall and NotifyReadConsumed
+  // (persistent capacity; closed under incoming_mu_ during Shutdown §5.7).
+  std::mutex incoming_mu_;
+  bool incoming_closed_ = false;
+  std::vector<PendingCall> incoming_calls_;
+  std::vector<ReadConsumedOp> incoming_reads_;
+  std::vector<PendingCall> drain_incoming_calls_;
+  std::vector<ReadConsumedOp> drain_incoming_reads_;
   // Snapshot of terminal transport/loop failure readable from caller threads
   // if loop_.Post() returns false after a fatal poll() exit.
   mutable std::mutex terminal_error_mu_;
@@ -367,6 +406,7 @@ class ChannelImpl {
   bool sticky_tf_ = false;
   TimerId connect_timer_ = 0;
   TimerId keepalive_timer_ = 0;
+  std::optional<std::chrono::steady_clock::time_point> keepalive_timer_due_;
   TimerId reconnect_timer_ = 0;
   TimerId goaway_drain_timer_ = 0;
   bool read_yield_pending_ = false;
@@ -374,6 +414,10 @@ class ChannelImpl {
   // continuation resumes the flush.
   bool write_yield_pending_ = false;
   bool pump_scheduled_ = false;
+  bool will_pump_pending_ = false;
+  bool needs_flush_ = false;
+  bool needs_rearm_keepalive_ = false;
+  bool default_authority_verified_ = false;
   bool tls_read_wants_write_ = false;
   bool tls_write_pending_ = false;
   bool tls_write_wants_read_ = false;
@@ -392,8 +436,10 @@ class ChannelImpl {
   // Queued while IDLE/CONNECTING, at the concurrent-stream cap, or (wait-for-
   // ready only) in TRANSIENT_FAILURE / GOAWAY drain.
   std::deque<PendingCall> pending_calls_;
-  // Streams currently open on the wire (mapped by call_id).
-  std::map<uint64_t, std::unique_ptr<CallState>> active_calls_;
+  // Streams currently open on the wire (small flat vector: max_concurrent_streams
+  // defaults to 8, so linear scan is 1 cache line with zero tree-node allocs;
+  // hot-path nghttp2 callbacks receive CallState* directly via stream_user_data).
+  std::vector<std::unique_ptr<CallState>> active_calls_;
   // Server-streaming calls whose wire stream closed cleanly while complete
   // messages remained in scanner_ behind a full delivery queue.
   std::map<uint64_t, std::unique_ptr<CallState>> draining_calls_;
@@ -415,7 +461,7 @@ class ChannelImpl {
   std::condition_variable state_cv_;
   // Upstream-format address of the current READY connection (EventThread
   // only); stamped into each call's CallCompletion at submission.
-  std::string peer_address_;
+  std::shared_ptr<const std::string> peer_address_;
   std::atomic<int64_t> effective_keepalive_time_ms_{0};
   std::atomic<uint64_t> connect_attempts_{0};
 

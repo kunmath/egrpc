@@ -69,7 +69,21 @@ void EventThread::SetWakeupCallback(std::function<void()> cb) {
   on_wakeup_ = std::move(cb);
 }
 
-void EventThread::Wake() noexcept { wakeup_.Notify(); }
+void EventThread::SetPostOpsCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_post_ops_ = std::move(cb);
+}
+
+void EventThread::SignalWake() noexcept {
+  if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
+    wakeup_.Notify();
+  }
+}
+
+void EventThread::Wake() noexcept {
+  side_channel_pending_.store(true, std::memory_order_seq_cst);
+  SignalWake();
+}
 
 bool EventThread::Start() {
   // mu_ is held across pthread_create so a concurrent Stop() can never
@@ -105,8 +119,9 @@ void EventThread::Stop(std::function<void()> final_op) {
       // a destructor path never allocates or fails to register final_op.
       final_op_ = std::move(final_op);
     }
+    has_pending_ops_.store(true, std::memory_order_seq_cst);
   }
-  wakeup_.Notify();
+  SignalWake();
   if (!was_started) return;
 
   if (IsOnEventThread()) {
@@ -129,8 +144,9 @@ bool EventThread::Post(std::function<void()> op) {
     std::lock_guard<std::mutex> lock(mu_);
     if (stop_requested_) return false;
     ops_.push_back(std::move(op));
+    has_pending_ops_.store(true, std::memory_order_seq_cst);
   }
-  wakeup_.Notify();
+  SignalWake();
   return true;
 }
 
@@ -161,21 +177,38 @@ void EventThread::UnwatchFd() {
 
 bool EventThread::IsOnEventThread() const { return g_current_event_thread == this; }
 
+bool EventThread::HasPendingWork(std::chrono::steady_clock::time_point now) {
+  if (has_pending_ops_.load(std::memory_order_acquire) ||
+      side_channel_pending_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  const auto next = timers_.NextDeadline();
+  return next.has_value() && *next <= now;
+}
+
 bool EventThread::RunPendingOps() {
-  if (on_wakeup_) on_wakeup_();
-  std::vector<std::function<void()>> ops;
+  if (on_wakeup_ && side_channel_pending_.exchange(false, std::memory_order_acq_rel)) {
+    on_wakeup_();
+  }
+  drain_ops_.clear();
   std::function<void()> final_op;
-  bool stopping;
-  {
+  bool stopping = false;
+  if (has_pending_ops_.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(mu_);
-    ops.swap(ops_);
+    drain_ops_.swap(ops_);
     stopping = stop_requested_;
     if (stopping) final_op = std::move(final_op_);
+    has_pending_ops_.store(false, std::memory_order_relaxed);
   }
-  for (auto& op : ops) op();
+  const bool ran_ops = !drain_ops_.empty();
+  for (auto& op : drain_ops_) op();
+  drain_ops_.clear();
   // Re-drain wakeup side-channel in case an op or concurrent caller queued
   // a no-alloc cancellation while ops were running.
-  if (on_wakeup_) on_wakeup_();
+  if (on_wakeup_ && side_channel_pending_.exchange(false, std::memory_order_acq_rel)) {
+    on_wakeup_();
+  }
+  if (ran_ops && !stopping && on_post_ops_) on_post_ops_();
   if (final_op) final_op();
   return stopping;
 }
@@ -185,8 +218,8 @@ void EventThread::Loop() {
     // Capture callbacks deferred from the *previous* turn before draining
     // ops/timers, so any ScheduleNextTurn() called during this turn waits for
     // the next loop iteration (with timeout_ms = 0).
-    std::vector<std::function<void()>> deferred;
-    deferred.swap(next_turn_ops_);
+    deferred_ops_.clear();
+    deferred_ops_.swap(next_turn_ops_);
 
     // Ops first: they may add timers or change fd interest before we sleep.
     // Stop() drains already-queued ops (Post refuses new ones) and runs
@@ -196,8 +229,9 @@ void EventThread::Loop() {
 
     timers_.RunDue(std::chrono::steady_clock::now());
 
-    if (!deferred.empty()) {
-      for (auto& cb : deferred) cb();
+    if (!deferred_ops_.empty()) {
+      for (auto& cb : deferred_ops_) cb();
+      deferred_ops_.clear();
       // Re-check pending ops immediately if a deferred callback ran long.
       if (RunPendingOps()) return;
       timers_.RunDue(std::chrono::steady_clock::now());
@@ -218,8 +252,24 @@ void EventThread::Loop() {
 
     const int timeout_ms =
         next_turn_ops_.empty() ? timers_.PollTimeoutMs(std::chrono::steady_clock::now()) : 0;
-    const int rc = poll(fds, nfds, timeout_ms);
+
+    // Dekker handshake before blocking in poll(): announce sleeping, then
+    // re-check queues so no concurrent Post() or Wake() can miss signaling.
+    // When a socket fd is watched and ops are already pending, use timeout=0
+    // rather than skipping poll() so inbound socket responses are never starved
+    // by concurrent callers.
+    int effective_timeout = timeout_ms;
+    wake_signaled_.store(false, std::memory_order_seq_cst);
+    if (has_pending_ops_.load(std::memory_order_seq_cst) ||
+        side_channel_pending_.load(std::memory_order_seq_cst)) {
+      wake_signaled_.store(true, std::memory_order_seq_cst);
+      if (nfds == 1) continue;
+      effective_timeout = 0;
+    }
+
+    const int rc = poll(fds, nfds, effective_timeout);
     if (rc < 0) {
+      wake_signaled_.store(true, std::memory_order_seq_cst);
       if (errno == EINTR) continue;
       // poll() can only otherwise fail on programmer error (EBADF/EINVAL).
       // Close the Post() gate, drain already-queued ops, and notify the owner
@@ -242,6 +292,11 @@ void EventThread::Loop() {
 
     if (fds[0].revents != 0) {
       wakeup_.Drain();
+    }
+    wake_signaled_.store(true, std::memory_order_seq_cst);
+
+    if (fds[0].revents != 0 || has_pending_ops_.load(std::memory_order_acquire) ||
+        side_channel_pending_.load(std::memory_order_acquire)) {
       // Run queued control ops (Cancel, ReadConsumed, Shutdown) promptly before
       // socket I/O so busy streams cannot starve control operations.
       if (RunPendingOps()) return;
