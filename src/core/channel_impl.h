@@ -388,6 +388,9 @@ class ChannelImpl : private Http2Session::StreamDelegate, private CallState::Lis
   bool resolving_dns_ = false;
   uint64_t dns_gen_ = 0;
   uint64_t next_dns_gen_ = 0;
+  // Reused across reconnects on the EventThread (declared before sock_ so
+  // sock_ is always torn down before its SSL_CTX).
+  std::unique_ptr<TlsClientContext> tls_ctx_;
   std::unique_ptr<TlsSocket> sock_;
   std::unique_ptr<Http2Session> h2_;
   std::chrono::steady_clock::time_point attempt_started_{};

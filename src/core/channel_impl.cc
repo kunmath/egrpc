@@ -779,8 +779,9 @@ void ChannelImpl::OnDnsResolved(uint64_t generation) {
       }
     }
   }
+  if (!tls_ctx_) tls_ctx_ = std::make_unique<TlsClientContext>();
   sock_ = std::make_unique<TlsSocket>();
-  if (!sock_->StartConnect(host_, attempt_addresses_, tls_)) {
+  if (!sock_->StartConnect(host_, attempt_addresses_, tls_, tls_ctx_.get())) {
     EnterTransientFailure(sock_->error().empty() ? "connect failed" : sock_->error());
     return;
   }
@@ -1660,6 +1661,7 @@ void ChannelImpl::FatalLoopExit(std::string detail) {
     sock_->Close(/*graceful=*/!ssl_op_pending);
     sock_.reset();
   }
+  tls_ctx_.reset();
   pending_ignored_consumes_.clear();
   pending_protocol_resets_.clear();
   pending_stream_resets_.clear();
@@ -1767,6 +1769,7 @@ void ChannelImpl::DoShutdown() {
     sock_->Close(/*graceful=*/!ssl_op_pending);
     sock_.reset();
   }
+  tls_ctx_.reset();
   pending_ignored_consumes_.clear();
   pending_protocol_resets_.clear();
   pending_stream_resets_.clear();

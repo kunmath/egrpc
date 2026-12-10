@@ -12,6 +12,9 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(CheckIPOSupported)
+
+option(EGRPC_ENABLE_LTO "Enable Link-Time Optimization for libegrpc" OFF)
 
 # ---------------------------------------------------------------------------
 # Sanitizer knob (applied globally to compile AND link when non-empty).
@@ -67,6 +70,18 @@ set(EGRPC_SOURCES
 # ---------------------------------------------------------------------------
 add_library(egrpc_objects OBJECT ${EGRPC_SOURCES})
 set_target_properties(egrpc_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(egrpc_objects PRIVATE -ffunction-sections -fdata-sections)
+endif()
+set(_egrpc_ipo_ok FALSE)
+if(EGRPC_ENABLE_LTO AND NOT EGRPC_SANITIZE)
+  check_ipo_supported(RESULT _egrpc_ipo_ok OUTPUT _egrpc_ipo_err)
+  if(_egrpc_ipo_ok)
+    set_target_properties(egrpc_objects PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+  else()
+    message(WARNING "EGRPC_ENABLE_LTO requested but IPO not supported: ${_egrpc_ipo_err}")
+  endif()
+endif()
 # Internal headers live next to the sources (src/transport/..., src/core/...).
 target_include_directories(egrpc_objects PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -111,6 +126,19 @@ set_target_properties(egrpc_shared PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION 0
 )
+if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(egrpc_shared PRIVATE
+    -Wl,--gc-sections
+    -Wl,-Bsymbolic-functions
+    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/libegrpc.map"
+  )
+  set_property(TARGET egrpc_shared APPEND PROPERTY
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/libegrpc.map"
+  )
+endif()
+if(EGRPC_ENABLE_LTO AND NOT EGRPC_SANITIZE AND _egrpc_ipo_ok)
+  set_target_properties(egrpc_shared PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 # Namespaced aliases matching the installed CMake package targets
 # (enables add_subdirectory / FetchContent consumers to use egrpc::egrpc).

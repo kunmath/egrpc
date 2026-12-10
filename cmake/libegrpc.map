@@ -1,0 +1,23 @@
+{
+  global:
+    extern "C++" {
+      grpc::*;
+      egrpc::CreateChannel*;
+      egrpc::ChannelConfig::*;
+      egrpc::SetLogSink*;
+      egrpc::SetLogLevel*;
+      egrpc::GetLogLevel*;
+      egrpc::Log*;
+    };
+    # Itanium C++ ABI RTTI (typeinfo, typeinfo name, vtable, VTT) for public
+    # grpc::* types and egrpc::ChannelConfig. Unquoted glob patterns are needed
+    # because GNU ld treats quoted strings inside extern "C++" as literals.
+    _ZTIN4grpc*;
+    _ZTSN4grpc*;
+    _ZTVN4grpc*;
+    _ZTTN4grpc*;
+    _ZTIN5egrpc13ChannelConfigE;
+    _ZTSN5egrpc13ChannelConfigE;
+  local:
+    *;
+};

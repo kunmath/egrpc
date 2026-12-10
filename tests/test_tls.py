@@ -721,3 +721,38 @@ def test_channel_config_authority_and_ssl_override(shim_tls_bin, dns_name_certs)
         )
         assert code == _UNAUTHENTICATED, msg
         assert 'call host "alias.test.example" does not match SSL server name' in message, msg
+
+
+@pytest.mark.parametrize("max_ver", [ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2])
+def test_tls_session_resumption_across_reconnects(certs, run_probe, max_ver):
+    """Reusing TlsClientContext across 3 connections resumes on both the 2nd
+    and 3rd handshakes under both TLS 1.3 (NewSessionTicket) and TLS 1.2
+    (SSL_get1_session retention), while preserving ALPN h2 and cached
+    PeerMatchesHost verification."""
+    with TlsTestServer(certs.cert, certs.key, alpn_protocols=["h2"],
+                       maximum_version=max_ver) as srv:
+        result = run_probe("localhost", srv.port, "--ca", certs.cert, "--resume-check")
+    assert result.returncode == 0, result.stderr
+    assert "CONNECTED alpn=h2 reused=0,1,1" in result.stdout, result.stdout
+
+
+def test_tls_failed_hostname_or_alpn_never_caches_session(certs, run_probe):
+    """A session received during a handshake that fails post-handshake
+    hostname verification or ALPN h2 negotiation must be discarded and never
+    cached in TlsClientContext."""
+    with TlsTestServer(certs.cert, certs.key, alpn_protocols=["h2"]) as srv:
+        result = run_probe(
+            "localhost", srv.port, "--ca", certs.cert,
+            "--resume-reject-check", "--reject-server-name", "wrong.test.invalid",
+        )
+    assert result.returncode == 0, result.stderr
+    assert "REJECTED cached=0 next_reused=0" in result.stdout, result.stdout
+    assert "hostname mismatch" in result.stdout, result.stdout
+
+    with TlsTestServer(certs.cert, certs.key, alpn_protocols=["http/1.1"]) as srv:
+        result = run_probe(
+            "localhost", srv.port, "--ca", certs.cert, "--resume-reject-check",
+        )
+    assert result.returncode == 0, result.stderr
+    assert "REJECTED cached=0 next_reused=-1" in result.stdout, result.stdout
+    assert "ALPN" in result.stdout, result.stdout

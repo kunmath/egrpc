@@ -138,68 +138,87 @@ bool Asn1ToUtf8(const ASN1_STRING* str, std::string* out) {
   return true;
 }
 
-// grpc_ssl_host_matches_name() + tsi_ssl_peer_matches_name(). Every SAN
-// entry counts (DNS, email, URI, IP, and "other types"); the subject CN is
-// consulted only when the certificate has no SAN entry at all and the name
-// does not look like an IP address. IP names match IP SANs exactly. An IPv6
-// zone id is ignored. A SAN or CN that cannot be decoded rejects the
-// certificate, as upstream's peer construction fails on it.
-bool CertMatchesName(X509* cert, const std::string& peer_name) {
+// Extracts subject CN and all SANs from `cert` once at handshake completion.
+// Sets `valid = false` if any CN or SAN entry cannot be decoded (matching
+// upstream's peer construction failure).
+PeerCertNames ExtractPeerCertNames(X509* cert) {
+  PeerCertNames out;
+  if (cert == nullptr) return out;
+
+  // Upstream builds the whole peer first: an undecodable first CN fails the
+  // handshake even when a SAN would match.
+  if (X509_NAME* subject = X509_get_subject_name(cert)) {
+    const int cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (cn_index >= 0) {
+      const X509_NAME_ENTRY* cn_entry = X509_NAME_get_entry(subject, cn_index);
+      if (cn_entry == nullptr || !Asn1ToUtf8(X509_NAME_ENTRY_get_data(cn_entry), &out.cn)) {
+        return out;
+      }
+      out.has_cn = true;
+    }
+  }
+
+  std::unique_ptr<GENERAL_NAMES, GeneralNamesFree> names(
+      static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr)));
+  if (names != nullptr) {
+    const int count = sk_GENERAL_NAME_num(names.get());
+    out.sans.reserve(count > 0 ? static_cast<size_t>(count) : 0);
+    for (int i = 0; i < count; ++i) {
+      const GENERAL_NAME* gn = sk_GENERAL_NAME_value(names.get(), i);
+      std::string entry;
+      if (gn->type == GEN_DNS || gn->type == GEN_EMAIL || gn->type == GEN_URI) {
+        const ASN1_STRING* str = gn->type == GEN_DNS     ? gn->d.dNSName
+                                 : gn->type == GEN_EMAIL ? gn->d.rfc822Name
+                                                         : gn->d.uniformResourceIdentifier;
+        if (!Asn1ToUtf8(str, &entry)) return out;
+      } else if (gn->type == GEN_IPADD) {
+        const int len = ASN1_STRING_length(gn->d.iPAddress);
+        if (len != 4 && len != 16) return out;
+        char buf[INET6_ADDRSTRLEN];
+        if (inet_ntop(len == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(gn->d.iPAddress), buf,
+                      sizeof(buf)) == nullptr) {
+          return out;
+        }
+        entry = buf;
+      } else {
+        entry = "other types of SAN";
+      }
+      out.sans.push_back(std::move(entry));
+    }
+  }
+  out.valid = true;
+  return out;
+}
+
+// grpc_ssl_host_matches_name() + tsi_ssl_peer_matches_name() over cached peer
+// names (zero OpenSSL calls or ASN.1 decoding on per-call authority checks).
+bool PeerNamesMatchHost(const PeerCertNames& cert_names, const std::string& peer_name) {
+  if (!cert_names.valid) return false;
   std::string name = peer_name;
   const size_t zone = name.find('%');
   if (zone != std::string::npos) name.erase(zone);
   if (name.empty()) return false;
   const bool like_ip = LooksLikeIpAddress(name);
 
-  // Upstream builds the whole peer first: an undecodable first CN fails the
-  // handshake even when a SAN would match.
-  bool has_cn = false;
-  std::string cn;
-  if (X509_NAME* subject = X509_get_subject_name(cert)) {
-    const int cn_index = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
-    if (cn_index >= 0) {
-      const X509_NAME_ENTRY* cn_entry = X509_NAME_get_entry(subject, cn_index);
-      if (cn_entry == nullptr || !Asn1ToUtf8(X509_NAME_ENTRY_get_data(cn_entry), &cn)) {
-        return false;
-      }
-      has_cn = true;
-    }
+  for (const std::string& entry : cert_names.sans) {
+    const bool ok = like_ip ? (!entry.empty() && name == entry) : DoesEntryMatchName(entry, name);
+    if (ok) return true;
   }
+  if (!cert_names.sans.empty() || like_ip || !cert_names.has_cn) return false;
+  return DoesEntryMatchName(cert_names.cn, name);
+}
 
-  size_t san_count = 0;
-  bool matched = false;
-  std::unique_ptr<GENERAL_NAMES, GeneralNamesFree> names(
-      static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr)));
-  if (names != nullptr) {
-    for (int i = 0; i < sk_GENERAL_NAME_num(names.get()); ++i) {
-      const GENERAL_NAME* gn = sk_GENERAL_NAME_value(names.get(), i);
-      ++san_count;
-      std::string entry;
-      if (gn->type == GEN_DNS || gn->type == GEN_EMAIL || gn->type == GEN_URI) {
-        const ASN1_STRING* str = gn->type == GEN_DNS     ? gn->d.dNSName
-                                 : gn->type == GEN_EMAIL ? gn->d.rfc822Name
-                                                         : gn->d.uniformResourceIdentifier;
-        if (!Asn1ToUtf8(str, &entry)) return false;
-      } else if (gn->type == GEN_IPADD) {
-        const int len = ASN1_STRING_length(gn->d.iPAddress);
-        if (len != 4 && len != 16) return false;
-        char buf[INET6_ADDRSTRLEN];
-        if (inet_ntop(len == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(gn->d.iPAddress), buf,
-                      sizeof(buf)) == nullptr) {
-          return false;
-        }
-        entry = buf;
-      } else {
-        entry = "other types of SAN";
-      }
-      if (!matched) {
-        matched = like_ip ? (!entry.empty() && name == entry) : DoesEntryMatchName(entry, name);
-      }
-    }
-  }
-  if (matched) return true;
-  if (san_count != 0 || like_ip || !has_cn) return false;
-  return DoesEntryMatchName(cn, name);
+int SocketExIndex() {
+  static const int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+  return idx;
+}
+
+int OnNewSessionCallback(SSL* ssl, SSL_SESSION* sess) {
+  const int idx = SocketExIndex();
+  if (idx < 0) return 0;
+  auto* sock = static_cast<TlsSocket*>(SSL_get_ex_data(ssl, idx));
+  if (sock == nullptr) return 0;
+  return sock->OnSessionTicket(sess);
 }
 
 bool PemEndOfInput() {
@@ -209,28 +228,63 @@ bool PemEndOfInput() {
 
 }  // namespace
 
-TlsSocket::~TlsSocket() { Close(); }
+// --- TlsClientContext --------------------------------------------------------
 
-bool TlsSocket::CreateSslContext(const TlsConfig& config) {
+TlsClientContext::~TlsClientContext() {
+  ClearSession();
+  if (ssl_ctx_ != nullptr) {
+    SSL_CTX_free(ssl_ctx_);
+    ssl_ctx_ = nullptr;
+  }
+}
+
+void TlsClientContext::StoreSession(SSL_SESSION* sess) {
+  if (cached_session_ != nullptr) SSL_SESSION_free(cached_session_);
+  cached_session_ = sess;
+}
+
+SSL_SESSION* TlsClientContext::TakeSession() {
+  SSL_SESSION* s = cached_session_;
+  cached_session_ = nullptr;
+  return s;
+}
+
+void TlsClientContext::ClearSession() {
+  if (cached_session_ != nullptr) {
+    SSL_SESSION_free(cached_session_);
+    cached_session_ = nullptr;
+  }
+}
+
+bool TlsClientContext::Init(const TlsConfig& config, std::string* error) {
+  if (ssl_ctx_ != nullptr) return true;
+  auto fail = [&](std::string msg) {
+    if (ssl_ctx_ != nullptr) {
+      SSL_CTX_free(ssl_ctx_);
+      ssl_ctx_ = nullptr;
+    }
+    if (error != nullptr) *error = std::move(msg);
+    return false;
+  };
+
   ssl_ctx_ = SSL_CTX_new(TLS_client_method());
   if (ssl_ctx_ == nullptr) {
-    error_ = "SSL_CTX_new failed: " + SslErrorQueueString();
-    return false;
+    return fail("SSL_CTX_new failed: " + SslErrorQueueString());
   }
   if (SSL_CTX_set_min_proto_version(ssl_ctx_, TLS1_2_VERSION) != 1) {
-    error_ = "failed to set TLS 1.2 minimum: " + SslErrorQueueString();
-    return false;
+    return fail("failed to set TLS 1.2 minimum: " + SslErrorQueueString());
   }
   if (SSL_CTX_set_cipher_list(ssl_ctx_, kTls12CipherList) != 1) {
-    error_ = "failed to set TLS 1.2 cipher list: " + SslErrorQueueString();
-    return false;
+    return fail("failed to set TLS 1.2 cipher list: " + SslErrorQueueString());
   }
   SSL_CTX_set_options(ssl_ctx_, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_default_passwd_cb(ssl_ctx_, NoPassphrase);
   SSL_CTX_set_mode(ssl_ctx_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_CTX_set_session_cache_mode(ssl_ctx_,
+                                 SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+  SSL_CTX_sess_set_new_cb(ssl_ctx_, &OnNewSessionCallback);
   if (SSL_CTX_set_alpn_protos(ssl_ctx_, kAlpnH2, sizeof(kAlpnH2)) != 0) {
-    error_ = "failed to set ALPN protocols: " + SslErrorQueueString();
-    return false;
+    return fail("failed to set ALPN protocols: " + SslErrorQueueString());
   }
 
   verify_peer_ = !config.insecure_skip_verify_for_testing_only;
@@ -238,10 +292,7 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
     if (!config.ca_bundle_pem.empty()) {
       BIO* bio = NewPemBio(config.ca_bundle_pem);
-      if (bio == nullptr) {
-        error_ = "failed to allocate BIO for CA bundle";
-        return false;
-      }
+      if (bio == nullptr) return fail("failed to allocate BIO for CA bundle");
       X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx_);
       int added = 0;
       ERR_clear_error();
@@ -255,23 +306,19 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
       // PEM_R_NO_START_LINE is the expected end of the bundle; anything else
       // is a malformed certificate, which upstream rejects too.
       const bool clean_end = PemEndOfInput();
-      if (!clean_end) error_ = "malformed certificate in CA bundle PEM: " + SslErrorQueueString();
+      std::string err_msg;
+      if (!clean_end) err_msg = "malformed certificate in CA bundle PEM: " + SslErrorQueueString();
       ERR_clear_error();
       BIO_free(bio);
-      if (!clean_end) return false;
-      if (added == 0) {
-        error_ = "CA bundle PEM contained no certificates";
-        return false;
-      }
+      if (!clean_end) return fail(std::move(err_msg));
+      if (added == 0) return fail("CA bundle PEM contained no certificates");
     } else if (!config.ca_bundle_path.empty()) {
       if (SSL_CTX_load_verify_locations(ssl_ctx_, config.ca_bundle_path.c_str(), nullptr) != 1) {
-        error_ =
-            "failed to load CA bundle '" + config.ca_bundle_path + "': " + SslErrorQueueString();
-        return false;
+        return fail("failed to load CA bundle '" + config.ca_bundle_path +
+                    "': " + SslErrorQueueString());
       }
     } else if (SSL_CTX_set_default_verify_paths(ssl_ctx_) != 1) {
-      error_ = "failed to load system default CA paths: " + SslErrorQueueString();
-      return false;
+      return fail("failed to load system default CA paths: " + SslErrorQueueString());
     }
   } else {
     SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_NONE, nullptr);
@@ -280,59 +327,56 @@ bool TlsSocket::CreateSslContext(const TlsConfig& config) {
   const bool have_paths = !config.client_cert_path.empty() || !config.client_key_path.empty();
   const bool have_pem = !config.client_cert_chain_pem.empty() || !config.client_key_pem.empty();
   if (have_paths && have_pem) {
-    error_ =
-        "mTLS client identity must be given either as file paths or as in-memory PEM, not both";
-    return false;
+    return fail(
+        "mTLS client identity must be given either as file paths or as in-memory PEM, not both");
   }
-  if (have_pem) return LoadClientIdentityPem(config);
+  if (have_pem) {
+    std::string pem_err;
+    if (!LoadClientIdentityPem(config, &pem_err)) return fail(std::move(pem_err));
+    return true;
+  }
   if (have_paths) {
     if (config.client_cert_path.empty() || config.client_key_path.empty()) {
-      error_ = "mTLS config requires both client_cert_path and client_key_path";
-      return false;
+      return fail("mTLS config requires both client_cert_path and client_key_path");
     }
     if (SSL_CTX_use_certificate_chain_file(ssl_ctx_, config.client_cert_path.c_str()) != 1) {
-      error_ = "failed to load client certificate '" + config.client_cert_path +
-               "': " + SslErrorQueueString();
-      return false;
+      return fail("failed to load client certificate '" + config.client_cert_path +
+                  "': " + SslErrorQueueString());
     }
     if (SSL_CTX_use_PrivateKey_file(ssl_ctx_, config.client_key_path.c_str(), SSL_FILETYPE_PEM) !=
         1) {
-      error_ =
-          "failed to load client key '" + config.client_key_path + "': " + SslErrorQueueString();
-      return false;
+      return fail("failed to load client key '" + config.client_key_path +
+                  "': " + SslErrorQueueString());
     }
     if (SSL_CTX_check_private_key(ssl_ctx_) != 1) {
-      error_ = "client certificate and key do not match: " + SslErrorQueueString();
-      return false;
+      return fail("client certificate and key do not match: " + SslErrorQueueString());
     }
   }
   return true;
 }
 
-bool TlsSocket::LoadClientIdentityPem(const TlsConfig& config) {
-  if (config.client_cert_chain_pem.empty() || config.client_key_pem.empty()) {
-    error_ = "mTLS config requires both client_cert_chain_pem and client_key_pem";
+bool TlsClientContext::LoadClientIdentityPem(const TlsConfig& config, std::string* error) {
+  auto fail = [&](std::string msg) {
+    if (error != nullptr) *error = std::move(msg);
     return false;
+  };
+  if (config.client_cert_chain_pem.empty() || config.client_key_pem.empty()) {
+    return fail("mTLS config requires both client_cert_chain_pem and client_key_pem");
   }
 
   BIO* bio = NewPemBio(config.client_cert_chain_pem);
-  if (bio == nullptr) {
-    error_ = "failed to allocate BIO for client certificate chain";
-    return false;
-  }
+  if (bio == nullptr) return fail("failed to allocate BIO for client certificate chain");
   ERR_clear_error();
   X509* leaf = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
   if (leaf == nullptr) {
     BIO_free(bio);
-    error_ = "client certificate chain PEM contained no certificate: " + SslErrorQueueString();
-    return false;
+    return fail("client certificate chain PEM contained no certificate: " + SslErrorQueueString());
   }
   const int leaf_ok = SSL_CTX_use_certificate(ssl_ctx_, leaf);
   X509_free(leaf);
   if (leaf_ok != 1) {
     BIO_free(bio);
-    error_ = "failed to use client certificate: " + SslErrorQueueString();
-    return false;
+    return fail("failed to use client certificate: " + SslErrorQueueString());
   }
   for (;;) {
     X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
@@ -341,39 +385,48 @@ bool TlsSocket::LoadClientIdentityPem(const TlsConfig& config) {
     X509_free(cert);
     if (ok != 1) {
       BIO_free(bio);
-      error_ = "failed to add client chain certificate: " + SslErrorQueueString();
-      return false;
+      return fail("failed to add client chain certificate: " + SslErrorQueueString());
     }
   }
   BIO_free(bio);
   if (!PemEndOfInput()) {
-    error_ = "malformed certificate in client certificate chain PEM: " + SslErrorQueueString();
-    return false;
+    return fail("malformed certificate in client certificate chain PEM: " + SslErrorQueueString());
   }
   ERR_clear_error();  // expected PEM_R_NO_START_LINE after the last certificate
 
   bio = NewPemBio(config.client_key_pem);
-  if (bio == nullptr) {
-    error_ = "failed to allocate BIO for client key";
-    return false;
-  }
+  if (bio == nullptr) return fail("failed to allocate BIO for client key");
   EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, NoPassphrase, nullptr);
   BIO_free(bio);
-  if (key == nullptr) {
-    error_ = "failed to parse client key PEM: " + SslErrorQueueString();
-    return false;
-  }
+  if (key == nullptr) return fail("failed to parse client key PEM: " + SslErrorQueueString());
   const int key_ok = SSL_CTX_use_PrivateKey(ssl_ctx_, key);
   EVP_PKEY_free(key);
-  if (key_ok != 1) {
-    error_ = "failed to use client key: " + SslErrorQueueString();
-    return false;
-  }
+  if (key_ok != 1) return fail("failed to use client key: " + SslErrorQueueString());
   if (SSL_CTX_check_private_key(ssl_ctx_) != 1) {
-    error_ = "client certificate and key do not match: " + SslErrorQueueString();
-    return false;
+    return fail("client certificate and key do not match: " + SslErrorQueueString());
   }
   return true;
+}
+
+// --- TlsSocket ---------------------------------------------------------------
+
+TlsSocket::~TlsSocket() { Close(); }
+
+int TlsSocket::OnSessionTicket(SSL_SESSION* sess) {
+  // Only cache sessions when backed by a reusable channel context.
+  if (sess == nullptr || ctx_ == nullptr || owned_ctx_ != nullptr) return 0;
+  if (state_ == State::kConnected) {
+    // Post-handshake TLS 1.3 NewSessionTicket after chain/hostname/ALPN passed.
+    ctx_->StoreSession(sess);
+    return 1;
+  }
+  if (state_ == State::kTlsHandshake) {
+    // Hold until hostname and ALPN verification succeed in ContinueTlsHandshake.
+    if (pending_session_ != nullptr) SSL_SESSION_free(pending_session_);
+    pending_session_ = sess;
+    return 1;
+  }
+  return 0;
 }
 
 namespace {
@@ -405,7 +458,7 @@ bool TlsSocket::StartConnect(const std::string& host, uint16_t port, const TlsCo
 }
 
 bool TlsSocket::StartConnect(const std::string& host, const std::vector<ResolvedAddress>& addresses,
-                             const TlsConfig& config) {
+                             const TlsConfig& config, TlsClientContext* reusable_ctx) {
   if (state_ != State::kIdle) {
     Fail("StartConnect called twice on the same TlsSocket");
     return false;
@@ -418,11 +471,24 @@ bool TlsSocket::StartConnect(const std::string& host, const std::vector<Resolved
   tls_name_ =
       WithoutRootDot(config.server_name_override.empty() ? host : config.server_name_override);
   last_tls_error_.clear();
+  session_reused_ = false;
+  peer_names_ = PeerCertNames{};
 
-  if (!CreateSslContext(config)) {
-    Fail(error_);
-    return false;
+  if (reusable_ctx != nullptr) {
+    if (!reusable_ctx->Init(config, &error_)) {
+      Fail(error_);
+      return false;
+    }
+    ctx_ = reusable_ctx;
+  } else {
+    owned_ctx_ = std::make_unique<TlsClientContext>();
+    if (!owned_ctx_->Init(config, &error_)) {
+      Fail(error_);
+      return false;
+    }
+    ctx_ = owned_ctx_.get();
   }
+  verify_peer_ = ctx_->verify_peer();
 
   for (const ResolvedAddress& ra : addresses) {
     if (ra.len == 0 || ra.len > sizeof(sockaddr_storage)) continue;
@@ -496,10 +562,23 @@ TlsSocket::IoStatus TlsSocket::CheckTcpConnected() {
 
 TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
   if (ssl_ == nullptr) {
-    ssl_ = SSL_new(ssl_ctx_);
+    ssl_ = SSL_new(ctx_->ssl_ctx());
     if (ssl_ == nullptr) return Fail("SSL_new failed: " + SslErrorQueueString());
+    const int ex_idx = SocketExIndex();
+    if (ex_idx >= 0) {
+      if (SSL_set_ex_data(ssl_, ex_idx, this) != 1) ERR_clear_error();
+    }
     if (SSL_set_fd(ssl_, fd_) != 1) return Fail("SSL_set_fd failed: " + SslErrorQueueString());
     SSL_set_connect_state(ssl_);
+    // Attempt TLS session resumption when backed by a reusable channel context.
+    // TakeSession() consumes the single-use ticket so a rejected ticket can
+    // never poison a subsequent retry (even on address fallback).
+    if (ex_idx >= 0 && owned_ctx_ == nullptr && ctx_ != nullptr) {
+      if (SSL_SESSION* sess = ctx_->TakeSession()) {
+        if (SSL_set_session(ssl_, sess) != 1) ERR_clear_error();
+        SSL_SESSION_free(sess);
+      }
+    }
     // Like upstream, OpenSSL verifies only the chain; the peer name is
     // checked after the handshake by the upstream-equivalent matcher. No SNI
     // for names that look like IP addresses (upstream looks_like_ip_address).
@@ -518,9 +597,9 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
                                 "' failed: certificate verification failed");
       }
       X509* cert = SSL_get_peer_certificate(ssl_);
-      const bool name_ok = cert != nullptr && CertMatchesName(cert, tls_name_);
+      peer_names_ = ExtractPeerCertNames(cert);
       X509_free(cert);
-      if (!name_ok) {
+      if (!PeerNamesMatchHost(peer_names_, tls_name_)) {
         return HandleTlsFailure("TLS handshake with '" + host_ +
                                 "' failed: certificate verification failed: hostname mismatch");
       }
@@ -532,7 +611,23 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
       return HandleTlsFailure("server did not negotiate HTTP/2 via ALPN");
     }
     alpn_.assign(reinterpret_cast<const char*>(proto), proto_len);
+    session_reused_ = (SSL_session_reused(ssl_) == 1);
     state_ = State::kConnected;
+    // Promote any session ticket captured during handshake now that chain,
+    // hostname, and ALPN verification have all succeeded.
+    if (pending_session_ != nullptr) {
+      if (owned_ctx_ == nullptr && ctx_ != nullptr) {
+        ctx_->StoreSession(pending_session_);
+      } else {
+        SSL_SESSION_free(pending_session_);
+      }
+      pending_session_ = nullptr;
+    } else if (owned_ctx_ == nullptr && ctx_ != nullptr && session_reused_ &&
+               SSL_version(ssl_) < TLS1_3_VERSION) {
+      // TLS 1.2 resumed handshakes do not always fire a new-session callback;
+      // retain the resumed session so subsequent reconnects can resume too.
+      if (SSL_SESSION* s = SSL_get1_session(ssl_)) ctx_->StoreSession(s);
+    }
     desired_events_ = POLLIN;
     return IoStatus::kOk;
   }
@@ -568,8 +663,16 @@ TlsSocket::IoStatus TlsSocket::ContinueTlsHandshake() {
 
 TlsSocket::IoStatus TlsSocket::HandleTlsFailure(const std::string& detail) {
   last_tls_error_ = detail;
-  // Per-attempt teardown only: ssl_ctx_ and the remaining addresses survive.
+  // Per-attempt teardown only: ctx_ and the remaining addresses survive.
+  if (pending_session_ != nullptr) {
+    SSL_SESSION_free(pending_session_);
+    pending_session_ = nullptr;
+  }
+  peer_names_ = PeerCertNames{};
+  session_reused_ = false;
   if (ssl_ != nullptr) {
+    const int ex_idx = SocketExIndex();
+    if (ex_idx >= 0) SSL_set_ex_data(ssl_, ex_idx, nullptr);
     SSL_free(ssl_);
     ssl_ = nullptr;
   }
@@ -600,11 +703,7 @@ TlsSocket::IoStatus TlsSocket::SkipToNextAddress(const std::string& reason) {
 bool TlsSocket::PeerMatchesHost(const std::string& host) const {
   if (!verify_peer_) return true;
   if (ssl_ == nullptr || state_ != State::kConnected) return false;
-  X509* cert = SSL_get_peer_certificate(ssl_);
-  if (cert == nullptr) return false;
-  const bool ok = CertMatchesName(cert, host);
-  X509_free(cert);
-  return ok;
+  return PeerNamesMatchHost(peer_names_, host);
 }
 
 std::string WithoutRootDot(std::string name) {
@@ -709,14 +808,20 @@ TlsSocket::IoStatus TlsSocket::Fail(const std::string& message) {
   last_tls_error_.clear();
   state_ = State::kFailed;
   desired_events_ = 0;
+  if (pending_session_ != nullptr) {
+    SSL_SESSION_free(pending_session_);
+    pending_session_ = nullptr;
+  }
+  peer_names_ = PeerCertNames{};
+  session_reused_ = false;
   if (ssl_ != nullptr) {
+    const int ex_idx = SocketExIndex();
+    if (ex_idx >= 0) SSL_set_ex_data(ssl_, ex_idx, nullptr);
     SSL_free(ssl_);
     ssl_ = nullptr;
   }
-  if (ssl_ctx_ != nullptr) {
-    SSL_CTX_free(ssl_ctx_);
-    ssl_ctx_ = nullptr;
-  }
+  ctx_ = nullptr;
+  owned_ctx_.reset();
   if (fd_ >= 0) {
     close(fd_);
     fd_ = -1;
@@ -728,16 +833,22 @@ TlsSocket::IoStatus TlsSocket::Fail(const std::string& message) {
 }
 
 void TlsSocket::Close(bool graceful) {
+  if (pending_session_ != nullptr) {
+    SSL_SESSION_free(pending_session_);
+    pending_session_ = nullptr;
+  }
+  peer_names_ = PeerCertNames{};
+  session_reused_ = false;
   if (ssl_ != nullptr) {
+    const int ex_idx = SocketExIndex();
+    if (ex_idx >= 0) SSL_set_ex_data(ssl_, ex_idx, nullptr);
     // Best-effort, one try; skipped on abortive close (pending SSL operation).
     if (graceful && state_ == State::kConnected) SSL_shutdown(ssl_);
     SSL_free(ssl_);
     ssl_ = nullptr;
   }
-  if (ssl_ctx_ != nullptr) {
-    SSL_CTX_free(ssl_ctx_);
-    ssl_ctx_ = nullptr;
-  }
+  ctx_ = nullptr;
+  owned_ctx_.reset();
   if (fd_ >= 0) {
     close(fd_);
     fd_ = -1;

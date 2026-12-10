@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,7 @@
 // Forward-declare OpenSSL types so this header does not leak <openssl/*.h>.
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
+typedef struct ssl_session_st SSL_SESSION;
 
 namespace egrpc {
 namespace internal {
@@ -48,6 +50,50 @@ struct TlsConfig {
   // TEST RIGS ONLY: skips certificate chain and hostname verification.
   // Never set this in production code paths.
   bool insecure_skip_verify_for_testing_only = false;
+};
+
+// EventThread-owned reusable OpenSSL client context + single-slot TLS session
+// cache (TLS 1.3 NewSessionTicket / TLS 1.2 session resumption). Reusing this
+// across channel reconnects avoids re-parsing CA bundles and client certs on
+// every reconnect and enables 1-RTT session resumption.
+class TlsClientContext {
+ public:
+  TlsClientContext() = default;
+  ~TlsClientContext();
+
+  TlsClientContext(const TlsClientContext&) = delete;
+  TlsClientContext& operator=(const TlsClientContext&) = delete;
+
+  // Initializes SSL_CTX from `config` (idempotent if already ok()). Returns
+  // false and populates `*error` on failure without leaving a partial context.
+  bool Init(const TlsConfig& config, std::string* error);
+  bool ok() const { return ssl_ctx_ != nullptr; }
+  bool verify_peer() const { return verify_peer_; }
+  SSL_CTX* ssl_ctx() const { return ssl_ctx_; }
+
+  // Takes ownership of one ref to `sess`, replacing any prior cached session.
+  void StoreSession(SSL_SESSION* sess);
+  // Transfers ownership of one ref to the cached session (clearing the slot),
+  // or returns nullptr if none is cached.
+  SSL_SESSION* TakeSession();
+  bool has_cached_session() const { return cached_session_ != nullptr; }
+  void ClearSession();
+
+ private:
+  bool LoadClientIdentityPem(const TlsConfig& config, std::string* error);
+
+  SSL_CTX* ssl_ctx_ = nullptr;
+  SSL_SESSION* cached_session_ = nullptr;
+  bool verify_peer_ = true;
+};
+
+// Cached decoded SANs and subject CN extracted once from the verified peer
+// certificate at handshake completion (avoids per-call X509 ASN.1 decoding).
+struct PeerCertNames {
+  bool valid = false;
+  bool has_cn = false;
+  std::string cn;
+  std::vector<std::string> sans;
 };
 
 class TlsSocket {
@@ -84,8 +130,11 @@ class TlsSocket {
   // set. Returns false and sets state kFailed
   // on immediate failure (empty address list, socket creation, or CA/cert
   // config errors). This is the overload M6's ChannelImpl uses.
+  // If `reusable_ctx` is non-null, it must outlive this TlsSocket; its SSL_CTX
+  // is initialized lazily once and reused across reconnects along with any
+  // TLS session ticket.
   bool StartConnect(const std::string& host, const std::vector<ResolvedAddress>& addresses,
-                    const TlsConfig& config);
+                    const TlsConfig& config, TlsClientContext* reusable_ctx = nullptr);
 
   // Blocking convenience wrapper for standalone probes and tests (the M1/M2
   // tls_connect / h2_keepalive probes): resolves host:port with a blocking
@@ -141,10 +190,13 @@ class TlsSocket {
   const std::string& error() const { return error_; }
   // Negotiated ALPN protocol (valid in kConnected; always "h2").
   const std::string& alpn() const { return alpn_; }
+  // True if the completed TLS handshake resumed a cached session.
+  bool session_reused() const { return session_reused_; }
+
+  // Internal OpenSSL session-ticket trampoline hook (EventThread only).
+  int OnSessionTicket(SSL_SESSION* sess);
 
  private:
-  bool CreateSslContext(const TlsConfig& config);
-  bool LoadClientIdentityPem(const TlsConfig& config);
   // Opens a non-blocking socket to addresses_[next_address_] and starts
   // connect(); advances next_address_. Returns false when out of addresses.
   bool TryNextAddress();
@@ -160,8 +212,12 @@ class TlsSocket {
 
   State state_ = State::kIdle;
   int fd_ = -1;
-  SSL_CTX* ssl_ctx_ = nullptr;
+  std::unique_ptr<TlsClientContext> owned_ctx_;  // set only when no reusable_ctx passed
+  TlsClientContext* ctx_ = nullptr;              // non-owning view of active context
   SSL* ssl_ = nullptr;
+  SSL_SESSION* pending_session_ = nullptr;  // promoted to ctx_ only after kConnected
+  bool session_reused_ = false;
+  PeerCertNames peer_names_;
   std::string host_;      // connect host (error messages)
   std::string tls_name_;  // SNI + hostname verification (host_ or override)
   bool verify_peer_ = true;

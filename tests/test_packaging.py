@@ -129,6 +129,37 @@ def test_installed_shared_library_has_no_protobuf_or_abseil_linkage(installed_pr
     assert not any("absl" in lib for lib in needed), needed
 
 
+def test_installed_shared_library_hides_internal_symbols(installed_prefix):
+    """libegrpc.so exports the public grpc:: / egrpc:: API (including RTTI
+    typeinfo/vtable for grpc::Channel) and hides egrpc::internal::* symbols
+    via the linker version script."""
+    prefix, _, _, _ = installed_prefix
+    so_path = _find_installed_lib(prefix, "libegrpc.so")
+    nm = shutil.which("nm")
+    if not nm:
+        pytest.skip("nm not available")
+    proc = subprocess.run(
+        [nm, "-D", "--defined-only", "-C", str(so_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lines = proc.stdout.splitlines()
+    leaked = [
+        line for line in lines
+        if re.search(r"\s+[TWVRBD]\s+(?:vtable for |typeinfo (?:name )?for )?egrpc::internal::", line)
+    ]
+    assert not leaked, leaked
+    for required in (
+        "typeinfo for grpc::Channel",
+        "vtable for grpc::Channel",
+        "egrpc::CreateChannel(",
+        "egrpc::SetLogSink(",
+        "grpc::CreateCustomChannel(",
+    ):
+        assert any(required in line for line in lines), (required, lines)
+
+
 def _write_full_protobuf_consumer(src_dir):
     (src_dir / "main.cc").write_text(
         textwrap.dedent(
@@ -143,6 +174,7 @@ def _write_full_protobuf_consumer(src_dir):
 
             #include <chrono>
             #include <type_traits>
+            #include <typeinfo>
 
             int main() {
               static_assert(std::is_base_of<google::protobuf::Message,
@@ -159,6 +191,11 @@ def _write_full_protobuf_consumer(src_dir):
               args.SetCompressionAlgorithm(GRPC_COMPRESS_GZIP);
 
               auto ch = grpc::CreateCustomChannel("127.0.0.1:1", creds, args);
+              grpc::ChannelInterface* iface = ch.get();
+              if (dynamic_cast<grpc::Channel*>(iface) == nullptr ||
+                  typeid(*iface) != typeid(grpc::Channel)) {
+                return 2;
+              }
               grpc::ClientContext ctx;
               ctx.set_deadline(std::chrono::steady_clock::now() + std::chrono::seconds(5));
               ctx.TryCancel();
